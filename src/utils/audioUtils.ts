@@ -109,9 +109,39 @@ export function isVideoFile(fileOrType: File | Blob | string): boolean {
 }
 
 /**
+ * Helper to check if a file is already a compact compressed audio format
+ * (MP3, M4A, AAC, OGG, FLAC, WebM audio) that gemini-transcribe-1 can consume directly without WAV bloat.
+ */
+export function isCompressedAudioFile(fileOrBlob: File | Blob, fileName?: string): boolean {
+  if (!fileOrBlob || isVideoFile(fileOrBlob)) return false;
+  const type = (fileOrBlob.type || '').toLowerCase();
+  const name = (
+    fileName ||
+    ('name' in fileOrBlob && typeof (fileOrBlob as File).name === 'string' ? (fileOrBlob as File).name : '')
+  ).toLowerCase();
+  if (type === 'audio/wav' || type === 'audio/x-wav' || name.endsWith('.wav')) return false;
+  return (
+    type.includes('mpeg') ||
+    type.includes('mp3') ||
+    type.includes('mp4') ||
+    type.includes('m4a') ||
+    type.includes('aac') ||
+    type.includes('ogg') ||
+    type.includes('webm') ||
+    type.includes('flac') ||
+    name.endsWith('.mp3') ||
+    name.endsWith('.m4a') ||
+    name.endsWith('.aac') ||
+    name.endsWith('.ogg') ||
+    name.endsWith('.webm') ||
+    name.endsWith('.flac')
+  );
+}
+
+/**
  * Inspect Audio or Video duration and basic metadata
  */
-export async function getAudioMetadata(file: File | Blob, chunkDurationMinutes: number = 3): Promise<AudioMetadata> {
+export async function getAudioMetadata(file: File | Blob, chunkDurationMinutes: number = 0): Promise<AudioMetadata> {
   let duration = 0;
   let sampleRate = 44100;
   let channels = 2;
@@ -281,13 +311,17 @@ export async function getAudioMetadata(file: File | Blob, chunkDurationMinutes: 
     duration = isVideo ? Math.max(1, file.size / (128 * 1024)) : Math.max(1, file.size / (16 * 1024));
   }
 
-  // Calculate chunk duration based on user custom setting (minimum 30 seconds, default 180s/3min)
-  const safeMinutes = Math.max(0.5, Math.min(15, chunkDurationMinutes || 3));
-  const CHUNK_DURATION = Math.round(safeMinutes * 60);
+  // chunkDurationMinutes === 0 means Smart Full-File Mode (no forced 15-minute cap)
+  const isSmartFullMode = !chunkDurationMinutes || chunkDurationMinutes <= 0;
+  const safeMinutes = isSmartFullMode ? 0 : Math.max(0.5, Math.min(60, chunkDurationMinutes));
+  const CHUNK_DURATION = isSmartFullMode ? 0 : Math.round(safeMinutes * 60);
 
-  // Audio/video longer than the chunk threshold or file size > 8MB triggers smart chunking
-  const isOver30Minutes = duration > CHUNK_DURATION || file.size > 8 * 1024 * 1024;
-  const suggestedChunkCount = isOver30Minutes ? Math.max(1, Math.ceil(duration / CHUNK_DURATION)) : 1;
+  const isOver30Minutes = isSmartFullMode
+    ? false
+    : duration > CHUNK_DURATION;
+  const suggestedChunkCount = isSmartFullMode
+    ? 1
+    : Math.max(1, Math.ceil(duration / CHUNK_DURATION));
 
   return {
     duration,
@@ -659,5 +693,27 @@ export async function sliceAudioFile(
 
   await audioCtx.close().catch(() => {});
   return slices;
+}
+
+/**
+ * Decode any audio File/Blob and re-encode as 24kHz mono 16-bit PCM WAV base64
+ * (recommended format for Gemini Voice Replication source & consent audio).
+ */
+export async function audioBlobTo24kMonoWavBase64(
+  blob: Blob
+): Promise<{ base64: string; mimeType: string; durationSec: number }> {
+  const arrayBuffer = await blob.arrayBuffer();
+  const AudioContextClass =
+    window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const audioCtx = new AudioContextClass();
+  try {
+    const decoded = await audioCtx.decodeAudioData(arrayBuffer);
+    const durationSec = decoded.duration;
+    const wavBlob = await audioBufferTo16kMonoWavBlob(decoded, 0, durationSec, 24000);
+    const base64 = await fileToBase64(wavBlob);
+    return { base64, mimeType: 'audio/wav', durationSec };
+  } finally {
+    await audioCtx.close().catch(() => {});
+  }
 }
 

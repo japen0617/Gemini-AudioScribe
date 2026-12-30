@@ -1,4 +1,4 @@
-import { TranscriptionProject } from '../types';
+import { TranscriptionProject, VoiceAsset } from '../types';
 
 const DB_NAME = 'AudioScribeStudioDB';
 const DB_VERSION = 1;
@@ -149,6 +149,32 @@ export async function getProjectById(id: string): Promise<TranscriptionProject |
   }
 }
 
+export async function deleteAudioBlobsByPrefix(prefix: string): Promise<void> {
+  try {
+    const db = await openDB();
+    const tx = db.transaction([STORE_AUDIO], 'readwrite');
+    const store = tx.objectStore(STORE_AUDIO);
+    const req = store.openCursor();
+    await new Promise<void>((resolve) => {
+      req.onsuccess = (event) => {
+        const cursor = (event.target as IDBRequest<IDBCursorWithValue | null>).result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        const key = String(cursor.key || '');
+        if (key.startsWith(prefix)) {
+          cursor.delete();
+        }
+        cursor.continue();
+      };
+      req.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore IndexedDB cleanup errors
+  }
+}
+
 export async function deleteProjectFromDB(id: string): Promise<void> {
   try {
     const db = await openDB();
@@ -156,10 +182,14 @@ export async function deleteProjectFromDB(id: string): Promise<void> {
     tx.objectStore(STORE_PROJECTS).delete(id);
     tx.objectStore(STORE_AUDIO).delete(id);
 
-    return new Promise((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
+    await deleteAudioBlobsByPrefix(`dub_${id}_`);
+    await deleteAudioBlobsByPrefix(`dub_mix_${id}`);
+    await deleteAudioBlobsByPrefix(`dub_pure_${id}`);
+    await deleteAudioBlobsByPrefix(`video_${id}`);
   } catch {
     const existing = getAllProjectsFromStorage().filter((p) => p.id !== id);
     localStorage.setItem('audioscribe_projects', JSON.stringify(existing));
@@ -180,10 +210,16 @@ export async function deleteMultipleProjectsFromDB(ids: string[]): Promise<void>
       audioStore.delete(id);
     }
 
-    return new Promise((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
+    for (const id of ids) {
+      await deleteAudioBlobsByPrefix(`dub_${id}_`);
+      await deleteAudioBlobsByPrefix(`dub_mix_${id}`);
+      await deleteAudioBlobsByPrefix(`dub_pure_${id}`);
+      await deleteAudioBlobsByPrefix(`video_${id}`);
+    }
   } catch {
     const existing = getAllProjectsFromStorage().filter((p) => !idSet.has(p.id));
     localStorage.setItem('audioscribe_projects', JSON.stringify(existing));
@@ -214,4 +250,39 @@ function getAllProjectsFromStorage(): TranscriptionProject[] {
   } catch {
     return [];
   }
+}
+
+const CUSTOM_VOICES_STORAGE_KEY = 'audioscribe_custom_voices_v1';
+
+export function getCustomVoicesFromStorage(): VoiceAsset[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_VOICES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((v) => v && typeof v.id === 'string');
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomVoiceToStorage(voice: VoiceAsset): VoiceAsset[] {
+  const existing = getCustomVoicesFromStorage().filter((v) => v.id !== voice.id);
+  const updated = [voice, ...existing].slice(0, 50);
+  try {
+    localStorage.setItem(CUSTOM_VOICES_STORAGE_KEY, JSON.stringify(updated));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return updated;
+}
+
+export function removeCustomVoiceFromStorage(voiceId: string): VoiceAsset[] {
+  const updated = getCustomVoicesFromStorage().filter((v) => v.id !== voiceId && v.voiceKey !== voiceId);
+  try {
+    localStorage.setItem(CUSTOM_VOICES_STORAGE_KEY, JSON.stringify(updated));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return updated;
 }

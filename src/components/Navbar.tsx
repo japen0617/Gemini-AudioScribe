@@ -34,8 +34,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   const getPlatformBadge = () => {
     if (activePlatform === 'agent_platform') {
       return {
-        label: 'Vertex AI',
-        subText: 'Agent Platform',
+        label: 'Gemini Platform',
+        subText: 'aiplatform.googleapis.com',
         badgeBg: 'bg-purple-500/20 border-purple-500/40 text-purple-300',
         dotColor: 'bg-purple-400',
         icon: <Layers className="w-3.5 h-3.5 text-purple-400" />,

@@ -3,10 +3,7 @@ import {
   Upload,
   Mic,
   Square,
-  Play,
-  Pause,
   Sparkles,
-  AlertTriangle,
   Languages,
   CheckCircle2,
   FileAudio,
@@ -15,13 +12,14 @@ import {
   Radio,
   Clock,
   Scissors,
-  Layers,
   Zap,
   Key,
   Loader2,
   Check,
   BookOpen,
   X,
+  Users,
+  Cloud,
 } from 'lucide-react';
 import {
   getAudioMetadata,
@@ -29,12 +27,14 @@ import {
   AudioMetadata,
   pcmBase64ToWavBlob,
   isVideoFile,
+  isCompressedAudioFile,
 } from '../utils/audioUtils';
 import { SUPPORTED_LANGUAGES, ApiConfig } from '../types';
 
 interface AudioUploaderProps {
   onStartProcessing: (config: {
-    audioFile: File | Blob;
+    audioFile?: File | Blob;
+    gcsUri?: string;
     fileName: string;
     mimeType: string;
     duration: number;
@@ -42,6 +42,7 @@ interface AudioUploaderProps {
     languageHint: string;
     targetTranslationLang?: string;
     generateSummary: boolean;
+    enableDiarization: boolean;
     chunkDurationMinutes?: number;
     customVocabulary?: string[];
   }) => void;
@@ -56,8 +57,14 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
   apiConfig,
   onOpenApiSettings,
 }) => {
-  const [activeMode, setActiveMode] = useState<'upload' | 'record' | 'sample'>('upload');
-  
+  const isAgentPlatform = apiConfig?.platform === 'agent_platform';
+  const [activeMode, setActiveMode] = useState<'upload' | 'record' | 'sample' | 'gcs'>('upload');
+
+  // GCS URI state (for Agent Platform)
+  const [gcsUri, setGcsUri] = useState<string>('');
+  const [gcsMimeType, setGcsMimeType] = useState<string>('audio/mp3');
+  const [gcsEstimatedMinutes, setGcsEstimatedMinutes] = useState<string>('');
+
   // File state
   const [selectedFile, setSelectedFile] = useState<File | Blob | null>(null);
   const [fileName, setFileName] = useState<string>('');
@@ -77,18 +84,52 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
   const [targetTranslationLang, setTargetTranslationLang] = useState<string>('en');
   const [enableTranslation, setEnableTranslation] = useState<boolean>(true);
   const [generateSummary, setGenerateSummary] = useState<boolean>(true);
+  const [enableDiarization, setEnableDiarization] = useState<boolean>(() => {
+    const saved = localStorage.getItem('audioscribe_enable_diarization');
+    return saved === 'true';
+  });
 
-  // Custom chunk duration setting (in minutes, default 3)
+  // Chunk duration setting: 0 = Smart Full-File Mode (recommended, no 15-min cap)
   const [chunkDurationMinutes, setChunkDurationMinutes] = useState<number>(() => {
-    const saved = localStorage.getItem('gemini_custom_chunk_minutes');
-    const parsed = saved ? parseFloat(saved) : 3;
-    return parsed >= 0.5 && parsed <= 15 ? parsed : 3;
+    const saved = localStorage.getItem('gemini_custom_chunk_minutes_v2');
+    if (saved === null) return 0;
+    const parsed = parseFloat(saved);
+    return !isNaN(parsed) && parsed >= 0 && parsed <= 60 ? parsed : 0;
   });
   const [isCustomInputMode, setIsCustomInputMode] = useState<boolean>(() => {
-    const saved = localStorage.getItem('gemini_custom_chunk_minutes');
-    const parsed = saved ? parseFloat(saved) : 3;
-    return ![1, 2, 3, 5, 10, 15].includes(parsed);
+    const saved = localStorage.getItem('gemini_custom_chunk_minutes_v2');
+    if (saved === null) return false;
+    const parsed = parseFloat(saved);
+    return ![0, 5, 10, 14, 30, 60].includes(parsed);
   });
+
+  // Switch off GCS tab if user switches platform back to AI Studio
+  useEffect(() => {
+    if (!isAgentPlatform && activeMode === 'gcs') {
+      setActiveMode('upload');
+    }
+  }, [isAgentPlatform, activeMode]);
+
+  const handleToggleDiarization = (checked: boolean) => {
+    setEnableDiarization(checked);
+    try {
+      localStorage.setItem('audioscribe_enable_diarization', String(checked));
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
+  const handleGcsUriChange = (val: string) => {
+    setGcsUri(val);
+    const lower = val.trim().toLowerCase();
+    if (lower.endsWith('.wav')) setGcsMimeType('audio/wav');
+    else if (lower.endsWith('.m4a') || lower.endsWith('.mp4')) setGcsMimeType('audio/mp4');
+    else if (lower.endsWith('.ogg')) setGcsMimeType('audio/ogg');
+    else if (lower.endsWith('.flac')) setGcsMimeType('audio/flac');
+    else if (lower.endsWith('.webm')) setGcsMimeType('audio/webm');
+    else if (lower.endsWith('.aac')) setGcsMimeType('audio/aac');
+    else if (lower.endsWith('.mp3')) setGcsMimeType('audio/mp3');
+  };
 
   // Pre-transcription Custom Vocabulary (domain terms, names, or "misheard => correct" pairs)
   const [customVocabularyText, setCustomVocabularyText] = useState<string>(() => {
@@ -389,8 +430,31 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
     }
   };
 
+  const isGcsValid = activeMode === 'gcs' && /^gs:\/\/[a-z0-9][a-z0-9._-]{1,220}\/.+$/i.test(gcsUri.trim());
+
   // Submit
   const handleStart = () => {
+    if (activeMode === 'gcs') {
+      if (!isGcsValid) return;
+      const trimmedUri = gcsUri.trim();
+      const extractedName = trimmedUri.split('/').pop() || 'gcs_audio.mp3';
+      const estMins = parseFloat(gcsEstimatedMinutes);
+      onStartProcessing({
+        gcsUri: trimmedUri,
+        fileName: extractedName,
+        mimeType: gcsMimeType,
+        duration: !isNaN(estMins) && estMins > 0 ? Math.round(estMins * 60) : 0,
+        isOver30Minutes: !isNaN(estMins) && estMins > 30,
+        languageHint,
+        targetTranslationLang: enableTranslation ? targetTranslationLang : undefined,
+        generateSummary,
+        enableDiarization,
+        chunkDurationMinutes: 0,
+        customVocabulary: customVocabularyList.length > 0 ? customVocabularyList : undefined,
+      });
+      return;
+    }
+
     if (!selectedFile) return;
 
     onStartProcessing({
@@ -402,6 +466,7 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
       languageHint,
       targetTranslationLang: enableTranslation ? targetTranslationLang : undefined,
       generateSummary,
+      enableDiarization,
       chunkDurationMinutes,
       customVocabulary: customVocabularyList.length > 0 ? customVocabularyList : undefined,
     });
@@ -410,32 +475,29 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
   return (
     <div className="max-w-4xl mx-auto space-y-6">
       {/* Header Banner */}
-      <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 rounded-2xl border border-indigo-900/50 p-6 shadow-xl relative overflow-hidden">
-        <div className="absolute right-0 top-0 translate-x-8 -translate-y-8 w-64 h-64 bg-indigo-500/10 rounded-full blur-3xl pointer-events-none"></div>
-        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 relative z-10">
+      <div className="bg-slate-900 rounded-2xl border border-slate-800 p-6">
+        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
           <div>
-            <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-indigo-500/20 border border-indigo-500/30 text-indigo-300 text-xs font-semibold mb-2">
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>Gemini Transcribe 1 原生逐字時間軸核心（3.5 + VAD 備援）</span>
-            </div>
+            <p className="text-xs font-medium text-indigo-400 tracking-wide mb-1.5">
+              Gemini Transcribe 1 原生逐字時間軸 · Files API / GCS 大檔直傳 · AI 中文配音工作室
+            </p>
             <h1 className="text-2xl font-bold text-white tracking-tight">
               新增語音轉錄與 SRT 字幕專案
             </h1>
             <p className="text-slate-400 text-sm mt-1 max-w-xl">
-              支援音訊檔上傳或即時麥克風錄音。若檔案長度超過 30 分鐘，系統將自動啟動智能分段切割，確保轉錄高精準度與無縫拼接。
+              已解除 15 分鐘單段上限。Google AI Studio 自動走 Files API 整檔直傳（最長 8 小時），Gemini Platform 保留壓縮音訊直傳並支援 GCS 雲端路徑。
             </p>
           </div>
-          <div className="flex flex-col sm:flex-row items-start sm:items-center gap-2">
-            <div className="flex items-center space-x-2 bg-slate-800/80 px-3.5 py-2 rounded-xl border border-slate-700/80 text-xs text-slate-300">
-              <Clock className="w-4 h-4 text-cyan-400" />
-              <span>支援無長度限制 · 自動分段</span>
-            </div>
+          <div className="flex flex-col sm:flex-row items-start sm:items-center gap-2 shrink-0">
+            <span className="text-xs font-mono tabular-nums text-slate-400 whitespace-nowrap">
+              最長 8 小時 · 支援 2 GB
+            </span>
             {onOpenApiSettings && (
               <button
                 type="button"
                 id="uploader-header-api-key-btn"
                 onClick={onOpenApiSettings}
-                className={`flex items-center space-x-1.5 px-3 py-2 rounded-xl border text-xs font-medium transition-all ${
+                className={`flex items-center space-x-1.5 px-3 py-2 rounded-xl border text-xs font-medium whitespace-nowrap transition-colors ${
                   apiConfig?.apiKey
                     ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300 hover:bg-emerald-900/50'
                     : 'bg-indigo-950/50 border-indigo-500/40 text-indigo-200 hover:bg-indigo-900/60'
@@ -450,45 +512,60 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
       </div>
 
       {/* Input Mode Selector */}
-      <div className="flex p-1.5 bg-slate-900/80 rounded-xl border border-slate-800">
+      <div className="flex p-1.5 bg-slate-900 rounded-xl border border-slate-800 gap-1">
         <button
           id="tab-mode-upload"
           onClick={() => setActiveMode('upload')}
-          className={`flex-1 flex items-center justify-center space-x-2 py-2.5 rounded-lg text-sm font-medium transition-all ${
+          className={`flex-1 flex items-center justify-center space-x-2 py-2.5 px-3 rounded-lg text-sm font-medium whitespace-nowrap transition-colors ${
             activeMode === 'upload'
-              ? 'bg-indigo-600 text-white shadow-md'
+              ? 'bg-indigo-600 text-white'
               : 'text-slate-400 hover:text-slate-200'
           }`}
         >
-          <Upload className="w-4 h-4" />
+          <Upload className="w-4 h-4 shrink-0" />
           <span>上傳本機音檔</span>
         </button>
 
         <button
           id="tab-mode-record"
           onClick={() => setActiveMode('record')}
-          className={`flex-1 flex items-center justify-center space-x-2 py-2.5 rounded-lg text-sm font-medium transition-all ${
+          className={`flex-1 flex items-center justify-center space-x-2 py-2.5 px-3 rounded-lg text-sm font-medium whitespace-nowrap transition-colors ${
             activeMode === 'record'
-              ? 'bg-indigo-600 text-white shadow-md'
+              ? 'bg-indigo-600 text-white'
               : 'text-slate-400 hover:text-slate-200'
           }`}
         >
-          <Mic className="w-4 h-4" />
-          <span>麥克風即時錄音</span>
+          <Mic className="w-4 h-4 shrink-0" />
+          <span>即時錄音</span>
         </button>
 
         <button
           id="tab-mode-sample"
           onClick={() => setActiveMode('sample')}
-          className={`flex-1 flex items-center justify-center space-x-2 py-2.5 rounded-lg text-sm font-medium transition-all ${
+          className={`flex-1 flex items-center justify-center space-x-2 py-2.5 px-3 rounded-lg text-sm font-medium whitespace-nowrap transition-colors ${
             activeMode === 'sample'
-              ? 'bg-indigo-600 text-white shadow-md'
+              ? 'bg-indigo-600 text-white'
               : 'text-slate-400 hover:text-slate-200'
           }`}
         >
-          <Zap className="w-4 h-4" />
-          <span>試用範例音訊</span>
+          <Zap className="w-4 h-4 shrink-0" />
+          <span>範例音訊</span>
         </button>
+
+        {isAgentPlatform && (
+          <button
+            id="tab-mode-gcs"
+            onClick={() => setActiveMode('gcs')}
+            className={`flex-1 flex items-center justify-center space-x-2 py-2.5 px-3 rounded-lg text-sm font-medium whitespace-nowrap transition-colors ${
+              activeMode === 'gcs'
+                ? 'bg-indigo-600 text-white'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Cloud className="w-4 h-4 shrink-0" />
+            <span>GCS 雲端路徑</span>
+          </button>
+        )}
       </div>
 
       {/* Main Input Box */}
@@ -746,8 +823,87 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
           </div>
         )}
 
+        {activeMode === 'gcs' && isAgentPlatform && (
+          <div className="p-5 rounded-xl bg-slate-950/60 border border-slate-800 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-white flex items-center space-x-2">
+                  <Cloud className="w-4 h-4 text-cyan-400" />
+                  <span>Google Cloud Storage（gs://）雲端音檔直連</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-1">
+                  略過瀏覽器上傳與解碼，直接由 Gemini Platform 讀取 GCS Bucket 音檔（最長支援 8 小時 / 2 GB）。請確認您的 GCP 專案具備目標 Bucket 讀取權限。
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  GCS 檔案路徑（必填）
+                </label>
+                <input
+                  id="gcs-uri-input"
+                  type="text"
+                  value={gcsUri}
+                  onChange={(e) => handleGcsUriChange(e.target.value)}
+                  placeholder="gs://your-bucket-name/recordings/presentation.mp3"
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3.5 py-2.5 text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+                />
+                {gcsUri.trim() && !isGcsValid && (
+                  <p className="text-xs text-rose-400 mt-1">
+                    格式不正確，請以 gs:// 開頭並包含 Bucket 名稱與檔案路徑。
+                  </p>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                    音訊格式（自動依副檔名判斷）
+                  </label>
+                  <select
+                    value={gcsMimeType}
+                    onChange={(e) => setGcsMimeType(e.target.value)}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-cyan-500"
+                  >
+                    <option value="audio/mp3">MP3 (audio/mp3)</option>
+                    <option value="audio/mp4">M4A / MP4 (audio/mp4)</option>
+                    <option value="audio/wav">WAV (audio/wav)</option>
+                    <option value="audio/ogg">OGG (audio/ogg)</option>
+                    <option value="audio/flac">FLAC (audio/flac)</option>
+                    <option value="audio/aac">AAC (audio/aac)</option>
+                    <option value="audio/webm">WebM (audio/webm)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                    預估時長（分鐘，選填，用於逾時配置）
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="480"
+                    value={gcsEstimatedMinutes}
+                    onChange={(e) => setGcsEstimatedMinutes(e.target.value)}
+                    placeholder="例如：45"
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono tabular-nums text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {enableDiarization && (
+              <p className="text-xs text-amber-300/90 border-t border-slate-800 pt-3">
+                提醒：GCS 單次雲端直連模式下，若檔案超過 15 分鐘且開啟人聲標註，模型會自動忽略人聲標註以完成全片轉錄；若長檔必須區分多講者，建議改以本機檔案上傳觸發 14 分鐘跨段講者統整。
+              </p>
+            )}
+          </div>
+        )}
+
         {/* Selected Audio Preview & Duration Detection */}
-        {selectedFile && (
+        {selectedFile && activeMode !== 'gcs' && (
           <div className="bg-slate-950/80 rounded-xl p-4 border border-slate-800 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div className="flex items-center space-x-3">
@@ -820,125 +976,179 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
           </div>
         )}
 
-        {/* Custom Audio Chunking Duration Setting */}
-        <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-3">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div className="flex items-center space-x-2">
-              <div className="w-7 h-7 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center">
-                <Scissors className="w-3.5 h-3.5" />
+        {/* Speaker Diarization Control */}
+        <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2">
+          <label className="flex items-start justify-between gap-4 cursor-pointer">
+            <div className="flex items-start space-x-3">
+              <div className="w-7 h-7 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center shrink-0 mt-0.5">
+                <Users className="w-3.5 h-3.5" />
               </div>
               <div>
-                <span className="text-xs font-bold text-white">音訊切割單位長度 (分段時長)</span>
-                <p className="text-[11px] text-slate-400">
-                  當音訊超過此時長或檔案大於 8MB 時自動分段轉錄並精準拼接
+                <span className="text-xs font-bold text-white">啟用人聲標註（說話者分離，最多 8 人）</span>
+                <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+                  {enableDiarization
+                    ? '已開啟人聲標註 · 檔案超過 15 分鐘時將自動切為 ≤14 分鐘靜音切點，並由 Gemini Helium 自動統整跨段講者編號。'
+                    : '已解除 15 分鐘單段上限 · 關閉人聲標註時，AI Studio 可透過 Files API 單次整檔辨識最長 8 小時（2 GB）。'}
                 </p>
               </div>
             </div>
+            <input
+              id="toggle-enable-diarization"
+              type="checkbox"
+              checked={enableDiarization}
+              onChange={(e) => handleToggleDiarization(e.target.checked)}
+              className="mt-1 rounded border-slate-700 text-indigo-600 focus:ring-indigo-500 w-4 h-4 cursor-pointer shrink-0"
+            />
+          </label>
+        </div>
 
-            <div className="flex items-center space-x-1.5 self-start sm:self-auto">
-              <span className="text-xs font-mono px-2.5 py-1 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-bold">
-                目前設定: 每段 {chunkDurationMinutes} 分鐘
-              </span>
-            </div>
-          </div>
-
-          {/* Quick preset chips and custom input */}
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-            {[1, 2, 3, 5, 10, 15].map((presetMins) => {
-              const isActive = !isCustomInputMode && chunkDurationMinutes === presetMins;
-              return (
-                <button
-                  key={presetMins}
-                  type="button"
-                  onClick={() => {
-                    setIsCustomInputMode(false);
-                    setChunkDurationMinutes(presetMins);
-                    localStorage.setItem('gemini_custom_chunk_minutes', String(presetMins));
-                  }}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-all ${
-                    isActive
-                      ? 'bg-indigo-600 border-indigo-500 text-white shadow-md shadow-indigo-600/20 font-semibold scale-105'
-                      : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500 hover:bg-slate-800'
-                  }`}
-                >
-                  {presetMins} 分鐘 {presetMins === 3 ? '(推薦)' : presetMins === 15 ? '(上限)' : ''}
-                </button>
-              );
-            })}
-
-            <button
-              type="button"
-              onClick={() => setIsCustomInputMode(true)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-all ${
-                isCustomInputMode
-                  ? 'bg-purple-600 border-purple-500 text-white shadow-md shadow-purple-600/20 font-semibold'
-                  : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500 hover:bg-slate-800'
-              }`}
-            >
-              自訂分鐘數...
-            </button>
-          </div>
-
-          {/* Custom Minute Input Field */}
-          {isCustomInputMode && (
-            <div className="flex flex-col sm:flex-row sm:items-center gap-3 p-3 rounded-lg bg-slate-900/90 border border-purple-500/30 animate-fadeIn">
+        {/* Audio Transport & Chunking Strategy (No 15-min Hard Cap) */}
+        {activeMode !== 'gcs' && (
+          <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div className="flex items-center space-x-2">
-                <span className="text-xs text-slate-300 font-medium">自訂切割長度:</span>
-                <input
-                  type="number"
-                  min="0.5"
-                  max="15"
-                  step="0.5"
-                  value={chunkDurationMinutes}
-                  onChange={(e) => {
-                    const val = parseFloat(e.target.value);
-                    if (!isNaN(val)) {
-                      const safeVal = Math.max(0.5, Math.min(15, val));
-                      setChunkDurationMinutes(safeVal);
-                      localStorage.setItem('gemini_custom_chunk_minutes', String(safeVal));
-                    }
-                  }}
-                  className="w-24 bg-slate-950 border border-purple-500/50 rounded-lg px-2.5 py-1.5 text-sm text-white font-mono focus:outline-none focus:ring-1 focus:ring-purple-400 text-center"
-                />
-                <span className="text-xs text-slate-400">分鐘 (支援 0.5 ~ 15 分鐘)</span>
+                <div className="w-7 h-7 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center">
+                  <Scissors className="w-3.5 h-3.5" />
+                </div>
+                <div>
+                  <span className="text-xs font-bold text-white">長音訊傳輸與分段模式</span>
+                  <p className="text-[11px] text-slate-400">
+                    預設智慧整檔模式不再限制 15 分鐘；有需要也可手動指定分段時長
+                  </p>
+                </div>
               </div>
 
-              <input
-                type="range"
-                min="0.5"
-                max="15"
-                step="0.5"
-                value={chunkDurationMinutes}
-                onChange={(e) => {
-                  const val = parseFloat(e.target.value);
-                  setChunkDurationMinutes(val);
-                  localStorage.setItem('gemini_custom_chunk_minutes', String(val));
-                }}
-                className="flex-1 accent-purple-500 cursor-pointer"
-              />
-            </div>
-          )}
-
-          {/* Real-time estimation info */}
-          {audioMetadata && audioMetadata.duration > 0 && (
-            <div className="text-[11px] text-slate-400 flex items-center space-x-2 pt-1 border-t border-slate-800/60">
-              <Clock className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-              <span>
-                音訊總長度 <strong className="text-white font-mono">{audioMetadata.durationFormatted}</strong>
-                {audioMetadata.duration > chunkDurationMinutes * 60 || (selectedFile && selectedFile.size > 8 * 1024 * 1024) ? (
-                  <>
-                    {' '}➔ 依每段 <strong className="text-indigo-300 font-mono">{chunkDurationMinutes} 分鐘</strong> 切割，預計分為{' '}
-                    <strong className="text-amber-300 font-mono">{Math.max(1, Math.ceil(audioMetadata.duration / (chunkDurationMinutes * 60)))} 個片段</strong> 依序轉錄並無縫對齊
-                  </>
-                ) : (
-                  <>
-                    {' '}➔ 未超過 {chunkDurationMinutes} 分鐘，將作為<strong className="text-emerald-300">單一完整片段</strong>直接轉錄
-                  </>
-                )}
+              <span className="text-xs font-mono tabular-nums text-indigo-300 font-semibold whitespace-nowrap">
+                {chunkDurationMinutes === 0 ? '目前：智慧整檔模式' : `目前：每段 ${chunkDurationMinutes} 分鐘`}
               </span>
             </div>
-          )}
-        </div>
+
+            {/* Quick preset buttons */}
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {[
+                { val: 0, label: '智慧整檔模式（推薦）' },
+                { val: 5, label: '5 分鐘' },
+                { val: 10, label: '10 分鐘' },
+                { val: 14, label: '14 分鐘 (人聲標註)' },
+                { val: 30, label: '30 分鐘' },
+                { val: 60, label: '60 分鐘' },
+              ].map((preset) => {
+                const isActive = !isCustomInputMode && chunkDurationMinutes === preset.val;
+                return (
+                  <button
+                    key={preset.val}
+                    type="button"
+                    onClick={() => {
+                      setIsCustomInputMode(false);
+                      setChunkDurationMinutes(preset.val);
+                      localStorage.setItem('gemini_custom_chunk_minutes_v2', String(preset.val));
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border whitespace-nowrap transition-colors ${
+                      isActive
+                        ? 'bg-indigo-600 border-indigo-500 text-white font-semibold'
+                        : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500 hover:bg-slate-800'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setIsCustomInputMode(true);
+                  if (chunkDurationMinutes === 0) {
+                    setChunkDurationMinutes(14);
+                    localStorage.setItem('gemini_custom_chunk_minutes_v2', '14');
+                  }
+                }}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium border whitespace-nowrap transition-colors ${
+                  isCustomInputMode
+                    ? 'bg-indigo-600 border-indigo-500 text-white font-semibold'
+                    : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500 hover:bg-slate-800'
+                }`}
+              >
+                自訂分鐘數...
+              </button>
+            </div>
+
+            {/* Custom Minute Input Field (0.5 ~ 60 min) */}
+            {isCustomInputMode && (
+              <div className="flex flex-col sm:flex-row sm:items-center gap-3 p-3 rounded-lg bg-slate-900 border border-slate-700">
+                <div className="flex items-center space-x-2">
+                  <span className="text-xs text-slate-300 font-medium whitespace-nowrap">自訂分段長度:</span>
+                  <input
+                    type="number"
+                    min="0.5"
+                    max="60"
+                    step="0.5"
+                    value={chunkDurationMinutes || 14}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      if (!isNaN(val)) {
+                        const safeVal = Math.max(0.5, Math.min(60, val));
+                        setChunkDurationMinutes(safeVal);
+                        localStorage.setItem('gemini_custom_chunk_minutes_v2', String(safeVal));
+                      }
+                    }}
+                    className="w-24 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-sm text-white font-mono tabular-nums focus:outline-none focus:border-indigo-500 text-center"
+                  />
+                  <span className="text-xs text-slate-400 whitespace-nowrap">分鐘 (0.5 ~ 60)</span>
+                </div>
+
+                <input
+                  type="range"
+                  min="0.5"
+                  max="60"
+                  step="0.5"
+                  value={chunkDurationMinutes || 14}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    setChunkDurationMinutes(val);
+                    localStorage.setItem('gemini_custom_chunk_minutes_v2', String(val));
+                  }}
+                  className="flex-1 accent-indigo-500 cursor-pointer"
+                />
+              </div>
+            )}
+
+            {/* Real-time transport route summary */}
+            {audioMetadata && audioMetadata.duration > 0 && selectedFile && (
+              <div className="text-[11px] text-slate-400 flex items-center space-x-2 pt-2 border-t border-slate-800/80">
+                <Clock className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                <span className="font-mono tabular-nums">
+                  {audioMetadata.durationFormatted} · {(selectedFile.size / (1024 * 1024)).toFixed(2)} MB ·{' '}
+                  {enableDiarization && audioMetadata.duration > 890 ? (
+                    <span className="text-indigo-300 font-sans">
+                      開啟人聲標註且超過 15 分鐘 → 自動切為 {Math.ceil(audioMetadata.duration / 840)} 段（≤14 分鐘）並由 AI 統整跨段講者
+                    </span>
+                  ) : chunkDurationMinutes === 0 ? (
+                    !isAgentPlatform && selectedFile.size > 14 * 1024 * 1024 ? (
+                      <span className="text-emerald-300 font-sans">
+                        AI Studio 分片上傳 ＋ Gemini Files API 單次整檔辨識
+                      </span>
+                    ) : isAgentPlatform && selectedFile.size > 14 * 1024 * 1024 ? (
+                      <span className="text-amber-300 font-sans">
+                        Gemini Platform 超過 14 MB，背景自動分段轉錄（或改用「GCS 雲端路徑」單次直傳）
+                      </span>
+                    ) : isCompressedAudioFile(selectedFile, fileName) ? (
+                      <span className="text-emerald-300 font-sans">
+                        保留原始壓縮格式直傳（不轉 WAV、無 15 分鐘上限）
+                      </span>
+                    ) : (
+                      <span className="text-emerald-300 font-sans">單一完整片段直接辨識</span>
+                    )
+                  ) : (
+                    <span className="text-indigo-300 font-sans">
+                      依每段 {chunkDurationMinutes} 分鐘設定，預計分為 {Math.max(1, Math.ceil(audioMetadata.duration / (chunkDurationMinutes * 60)))} 個片段
+                    </span>
+                  )}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Pre-Transcription Custom Vocabulary / Glossary */}
         <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-3">
@@ -978,7 +1188,7 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
             rows={3}
             value={customVocabularyText}
             onChange={(e) => handleVocabularyTextChange(e.target.value)}
-            placeholder={'每行一個詞彙，或用逗號分隔。例如：\nGemini 4 Hydrogen, Vertex AI, Kubernetes\n台積電, 聯發科\n輝達 => NVIDIA'}
+            placeholder={'每行一個詞彙，或用逗號分隔。例如：\nGemini Helium, Gemini Platform, Kubernetes\n台積電, 聯發科\n輝達 => NVIDIA'}
             className="w-full bg-slate-900/90 border border-slate-700/80 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500/40 leading-relaxed resize-y"
           />
 
@@ -1075,18 +1285,24 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
           <button
             id="btn-start-transcribe"
             type="button"
-            disabled={!selectedFile || isProcessing || isAnalyzingAudio}
+            disabled={
+              (activeMode === 'gcs' ? !isGcsValid : !selectedFile) ||
+              isProcessing ||
+              isAnalyzingAudio
+            }
             onClick={handleStart}
-            className={`w-full py-3.5 px-6 rounded-xl font-semibold text-sm flex items-center justify-center space-x-2 transition-all shadow-lg ${
-              !selectedFile || isProcessing || isAnalyzingAudio
+            className={`w-full py-3.5 px-6 rounded-xl font-semibold text-sm flex items-center justify-center space-x-2 transition-colors ${
+              (activeMode === 'gcs' ? !isGcsValid : !selectedFile) || isProcessing || isAnalyzingAudio
                 ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
-                : 'bg-gradient-to-r from-indigo-600 via-blue-600 to-indigo-600 hover:from-indigo-500 hover:to-blue-500 text-white shadow-indigo-600/25 hover:shadow-indigo-600/40 hover:scale-[1.01]'
+                : 'bg-indigo-600 hover:bg-indigo-500 text-white'
             }`}
           >
             <Sparkles className="w-4 h-4" />
             <span>
               {isProcessing
                 ? '正在轉錄與生成字幕中...'
+                : activeMode === 'gcs'
+                ? '開始 GCS 雲端語音轉錄與字幕生成'
                 : '開始 AI 語音轉錄、SRT 字幕與內容摘要'}
             </span>
           </button>

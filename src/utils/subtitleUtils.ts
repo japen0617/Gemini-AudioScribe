@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import { SubtitleSegment, AIAnalysisSummary, TranscriptionProject } from '../types';
+import { getAudioBlob } from './db';
 
 /**
  * Format seconds to SRT format: HH:MM:SS,mmm
@@ -149,77 +150,103 @@ export function generateTxtTranscript(
 }
 
 /**
- * Generate comprehensive Markdown document
+ * Strip Markdown syntax while strictly preserving timestamps like [00:05:20]
  */
-export function generateMarkdownReport(project: TranscriptionProject): string {
-  const { title, fileName, duration, createdAt, summary, segments, translations } = project;
+export function stripMarkdownSyntax(text: string): string {
+  if (!text) return '';
+  return String(text)
+    .replace(/```[a-zA-Z0-9_-]*\n?/g, '')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/__([^_\n]+)__/g, '$1')
+    .replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '$1')
+    .replace(/~~([^~\n]+)~~/g, '$1')
+    .replace(/^\s*#{1,6}\s+/gm, '')
+    .replace(/^\s*>\s?/gm, '')
+    .replace(/^\s*[-*+]\s+\[[ xX]\]\s+/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '')
+    .replace(/^\s*---+\s*$/gm, '')
+    .trim();
+}
 
-  let md = `# 🎙️ ${title || '語音轉錄與摘要報告'}\n\n`;
-  md += `> **原始檔案**: ${fileName} | **時長**: ${secondsToDisplayTime(duration)} | **建立時間**: ${new Date(createdAt).toLocaleString('zh-TW')}\n\n`;
-  md += `---\n\n`;
+/**
+ * Generate comprehensive plain-text report (no Markdown syntax, preserves timestamps in chapters & transcript)
+ */
+export function generatePlainTextReport(project: TranscriptionProject): string {
+  const { title, fileName, duration, createdAt, summary, segments, translations } = project;
+  const clean = (s?: string) => stripMarkdownSyntax(String(s || ''));
+
+  let report = `${clean(title) || '語音轉錄與摘要報告'}\n`;
+  report += `原始檔案：${fileName} | 時長：${secondsToDisplayTime(duration)} | 建立時間：${new Date(createdAt).toLocaleString('zh-TW')}\n`;
+  report += `========================================\n\n`;
 
   if (summary) {
-    md += `## 📋 AI 內容執行摘要\n\n`;
-    md += `${summary.executiveSummary || '無摘要'}\n\n`;
+    report += `AI 內容執行摘要\n\n`;
+    report += `${clean(summary.executiveSummary) || '無摘要'}\n\n`;
 
     if (summary.keyPoints && summary.keyPoints.length > 0) {
-      md += `### 💡 核心重點要項\n\n`;
+      report += `核心重點要項\n\n`;
       summary.keyPoints.forEach((point, i) => {
-        md += `${i + 1}. ${point}\n`;
+        report += `${i + 1}. ${clean(point)}\n`;
       });
-      md += `\n`;
+      report += `\n`;
     }
 
     if (summary.actionItems && summary.actionItems.length > 0) {
-      md += `### 🎯 待辦事項與行動建議\n\n`;
-      summary.actionItems.forEach((action) => {
-        md += `- [ ] ${action}\n`;
+      report += `待辦事項與行動建議\n\n`;
+      summary.actionItems.forEach((action, i) => {
+        report += `${i + 1}. ${clean(action)}\n`;
       });
-      md += `\n`;
+      report += `\n`;
     }
 
     if (summary.chapters && summary.chapters.length > 0) {
-      md += `### ⏱️ 主題章節時間軸\n\n`;
+      report += `主題章節時間軸\n\n`;
       summary.chapters.forEach((ch) => {
-        md += `- **[${ch.timestampStr}] ${ch.title}**: ${ch.description}\n`;
+        const ts = ch.timestampStr || secondsToDisplayTime(ch.timestamp);
+        const chTitle = clean(ch.title);
+        const chDesc = clean(ch.description);
+        report += `[${ts}] ${chTitle}${chDesc ? `：${chDesc}` : ''}\n`;
       });
-      md += `\n`;
+      report += `\n`;
     }
 
     if (summary.keywords && summary.keywords.length > 0) {
-      md += `### 🏷️ 關鍵主題標籤\n\n`;
-      md += summary.keywords.map((k) => `\`#${k}\``).join(' ') + `\n\n`;
+      report += `關鍵主題標籤\n\n`;
+      report += summary.keywords.map((k) => clean(k).replace(/^#/, '')).filter(Boolean).join('、') + `\n\n`;
     }
-    md += `---\n\n`;
+    report += `========================================\n\n`;
   }
 
-  md += `## 📝 完整語音逐字稿 (含時間戳)\n\n`;
+  report += `完整語音逐字稿 (含時間戳)\n\n`;
   if (segments && segments.length > 0) {
     segments.forEach((seg) => {
-      const time = `\`[${secondsToDisplayTime(seg.start)}]\``;
-      const speaker = seg.speaker ? `**${seg.speaker}**: ` : '';
-      md += `${time} ${speaker}${seg.text}\n\n`;
+      const time = `[${secondsToDisplayTime(seg.start)}]`;
+      const speaker = seg.speaker ? `${clean(seg.speaker)}: ` : '';
+      report += `${time} ${speaker}${clean(seg.text)}\n\n`;
     });
   } else {
-    md += `${project.fullTranscript || '無逐字稿資料'}\n\n`;
+    report += `${clean(project.fullTranscript) || '無逐字稿資料'}\n\n`;
   }
 
   const langKeys = Object.keys(translations || {});
   if (langKeys.length > 0) {
-    md += `---\n\n## 🌐 多語言翻譯對照\n\n`;
+    report += `========================================\n\n多語言翻譯對照\n\n`;
     langKeys.forEach((key) => {
       const trans = translations[key];
-      md += `### 語言: ${trans.languageName} (${key})\n\n`;
+      report += `語言：${trans.languageName} (${key})\n\n`;
       segments.forEach((seg) => {
         const transSeg = trans.segments.find((s) => s.id === seg.id);
-        const transText = transSeg ? transSeg.text : '(無翻譯)';
-        md += `\`[${secondsToDisplayTime(seg.start)}]\` **原文**: ${seg.text}\n`;
-        md += `> **譯文**: ${transText}\n\n`;
+        const transText = transSeg ? clean(transSeg.text) : '(無翻譯)';
+        report += `[${secondsToDisplayTime(seg.start)}] 原文：${clean(seg.text)}\n`;
+        report += `譯文：${transText}\n\n`;
       });
     });
   }
 
-  return md;
+  return report;
 }
 
 /**
@@ -258,9 +285,9 @@ export async function downloadAllInZip(project: TranscriptionProject) {
   zip.file(`${safeName}_with_timestamps.txt`, txtWithTime);
   zip.file(`${safeName}_clean_transcript.txt`, txtPure);
 
-  // 4. Markdown Full Report
-  const mdReport = generateMarkdownReport(project);
-  zip.file(`${safeName}_report.md`, mdReport);
+  // 4. Plain Text Full Report (no Markdown, keeps chapter timeline timestamps)
+  const fullReport = generatePlainTextReport(project);
+  zip.file(`${safeName}_report.txt`, fullReport);
 
   // 5. JSON Raw Data
   const jsonData = JSON.stringify(project, null, 2);
@@ -286,6 +313,29 @@ export async function downloadAllInZip(project: TranscriptionProject) {
       const bilingualSrt = generateSrtContent(transSegments, { bilingual: true });
       transFolder?.file(`${safeName}_bilingual_${langCode}.srt`, bilingualSrt);
     });
+  }
+
+  // 7. Generated AI Chinese Dubbing WAVs (if available in IndexedDB)
+  if (project.dubbing?.mixedAudioKey || project.dubbing?.pureAudioKey) {
+    try {
+      const mixedBlob = project.dubbing.mixedAudioKey
+        ? await getAudioBlob(project.dubbing.mixedAudioKey)
+        : null;
+      const pureBlob = project.dubbing.pureAudioKey
+        ? await getAudioBlob(project.dubbing.pureAudioKey)
+        : null;
+      if (mixedBlob || pureBlob) {
+        const dubbingFolder = zip.folder('dubbing');
+        if (mixedBlob) {
+          dubbingFolder?.file(`${safeName}_dub_mixed.wav`, mixedBlob);
+        }
+        if (pureBlob) {
+          dubbingFolder?.file(`${safeName}_dub_pure.wav`, pureBlob);
+        }
+      }
+    } catch (e) {
+      console.warn('Unable to include dubbing audio in ZIP bundle:', e);
+    }
   }
 
   const zipBlob = await zip.generateAsync({ type: 'blob' });

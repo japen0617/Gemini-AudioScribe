@@ -1,11 +1,100 @@
 import express from 'express';
 import path from 'path';
+import fs from 'fs';
+import fsp from 'fs/promises';
+import os from 'os';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
 import * as OpenCC from 'opencc-js';
 
 dotenv.config();
+
+// Dedicated module-scope v1beta audio client for Voices API and Gemini 3.8 TTS
+const defaultAudioAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY || '',
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: { 'User-Agent': 'aistudio-build' },
+  },
+});
+
+function getAudioV1BetaClient(platformConfig: PlatformConfig): GoogleGenAI {
+  if (platformConfig.platform === 'agent_platform') {
+    // Gemini Platform (formerly Vertex AI): uses vertexai: true with apiVersion: 'v1beta1'
+    return createGenAIClient(platformConfig).client;
+  }
+  const customKey = (platformConfig.geminiApiKey || platformConfig.apiKey || '').trim();
+  if (!customKey || customKey === (process.env.GEMINI_API_KEY || '').trim()) {
+    return defaultAudioAi;
+  }
+  return new GoogleGenAI({
+    apiKey: customKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: { 'User-Agent': 'aistudio-build' },
+    },
+  });
+}
+
+// ---------------- Chunked Large-File Upload Temp Storage (for AI Studio Files API) ----------------
+const UPLOAD_TMP_DIR = path.join(os.tmpdir(), 'audioscribe_chunk_uploads');
+const UPLOAD_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/;
+const GCS_URI_REGEX = /^gs:\/\/[a-z0-9][a-z0-9._-]{1,220}\/.+$/i;
+
+interface PendingChunkUpload {
+  uploadId: string;
+  fileName: string;
+  mimeType: string;
+  totalChunks: number;
+  receivedChunks: Set<number>;
+  assembledPath?: string;
+  assembledSize?: number;
+  ready: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+const pendingUploads = new Map<string, PendingChunkUpload>();
+
+async function ensureUploadTmpDir(): Promise<void> {
+  await fsp.mkdir(UPLOAD_TMP_DIR, { recursive: true });
+}
+
+function sanitizeUploadId(raw?: string): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return UPLOAD_ID_REGEX.test(trimmed) ? trimmed : null;
+}
+
+async function cleanupPendingUpload(uploadId: string): Promise<void> {
+  const safeId = sanitizeUploadId(uploadId);
+  if (!safeId) return;
+  const record = pendingUploads.get(safeId);
+  pendingUploads.delete(safeId);
+  try {
+    if (record?.assembledPath) {
+      await fsp.unlink(record.assembledPath).catch(() => {});
+    }
+    const maxParts = record?.totalChunks || 0;
+    for (let i = 0; i < maxParts; i++) {
+      await fsp.unlink(path.join(UPLOAD_TMP_DIR, `${safeId}.part_${i}`)).catch(() => {});
+    }
+    await fsp.unlink(path.join(UPLOAD_TMP_DIR, `${safeId}.assembled`)).catch(() => {});
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+function cleanupExpiredUploads(): void {
+  const now = Date.now();
+  const ttlMs = 25 * 60 * 1000;
+  for (const [id, rec] of pendingUploads.entries()) {
+    if (now - rec.updatedAt > ttlMs) {
+      void cleanupPendingUpload(id);
+    }
+  }
+}
 
 // Deterministic Simplified-to-Traditional Chinese converter (Taiwan Standard)
 const s2tw = OpenCC.Converter({ from: 'cn', to: 'tw' });
@@ -205,13 +294,13 @@ function createGenAIClient(config: PlatformConfig): { client: GoogleGenAI; platf
 // Helper to call ai.models.generateContent with exponential backoff on 429 / 503 / transient rate limit errors
 // and automatic fallback model/client switching on high-demand, 404 or endpoint/model errors
 // Waterfall model cascade for text processing, proofreading, and general tasks:
-// 1. Gemini 4 Hydrogen (預設首選)
-// 2. Gemini 3.8 Flash (若 4 Hydrogen 額度滿/異常，優先降級)
+// 1. Gemini Helium (預設首選)
+// 2. Gemini 3.8 Flash (若 Helium 額度滿/異常，優先降級)
 // 3. Gemini 3.7 Flash (進一步降級)
 // 4. Gemini 3.5 Flash (第四層降級)
 // 5. Gemini 3.5 Flash Lite (超低延遲保底降級，<2s)
 const FLASH_CASCADE_MODELS = [
-  'gemini-4-hydrogen',
+  'gemini-helium',
   'gemini-3.8-flash',
   'gemini-3.7-flash',
   'gemini-3.5-flash',
@@ -226,10 +315,10 @@ async function generateContentWithRetry(
   onModelAttempt?: (model: string, attempt: number, reason?: string) => void
 ): Promise<any> {
   let attempt = 0;
-  let currentModel = params.model || 'gemini-4-hydrogen';
+  let currentModel = params.model || 'gemini-helium';
 
   // Construct candidate models sequence:
-  // gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.7-flash -> gemini-3.5-flash -> gemini-3.5-flash-lite
+  // gemini-helium -> gemini-3.8-flash -> gemini-3.7-flash -> gemini-3.5-flash -> gemini-3.5-flash-lite
   let candidateModels: string[];
   if (currentModel.includes('transcribe')) {
     candidateModels = [currentModel, ...FLASH_CASCADE_MODELS];
@@ -283,6 +372,15 @@ async function generateContentWithRetry(
       attempt++;
       const errMsg = err?.message || String(err || '');
       const status = err?.status || err?.code;
+      const isBillingError =
+        status === 402 ||
+        errMsg.includes('402') ||
+        errMsg.toLowerCase().includes('payment_required') ||
+        errMsg.toLowerCase().includes('prepayment credits') ||
+        errMsg.toLowerCase().includes('credits are depleted');
+      if (isBillingError) {
+        throw err;
+      }
       const isRateLimit =
         status === 429 ||
         status === 'RESOURCE_EXHAUSTED' ||
@@ -373,12 +471,12 @@ function getPlatformModels(platform: 'gemini_api' | 'agent_platform') {
     return {
       primaryTranscribe: 'gemini-transcribe-1',
       transcribe: 'gemini-3.5-transcribe-preview',
-      fallback: 'gemini-4-hydrogen',
-      general: 'gemini-4-hydrogen',
+      fallback: 'gemini-helium',
+      general: 'gemini-helium',
       cascadeFallback1: 'gemini-3.8-flash',
       cascadeFallback2: 'gemini-3.7-flash',
       cascadeFallback3: 'gemini-3.5-flash',
-      modelName: 'Gemini Transcribe 1 (備援: Gemini 3.5 Transcribe Preview + VAD) + Gemini 4 Hydrogen',
+      modelName: 'Gemini Transcribe 1 (備援: Gemini 3.5 Transcribe Preview + VAD) + Gemini Helium',
       maxAudioDurationMinutes: 15,
       supportedDataTypes: 'Inputs: audio Output: text + word timestamps',
       locations: 'global',
@@ -388,12 +486,12 @@ function getPlatformModels(platform: 'gemini_api' | 'agent_platform') {
   return {
     primaryTranscribe: 'gemini-transcribe-1',
     transcribe: 'gemini-3.5-transcribe',
-    fallback: 'gemini-4-hydrogen',
-    general: 'gemini-4-hydrogen',
+    fallback: 'gemini-helium',
+    general: 'gemini-helium',
     cascadeFallback1: 'gemini-3.8-flash',
     cascadeFallback2: 'gemini-3.7-flash',
     cascadeFallback3: 'gemini-3.5-flash',
-    modelName: 'Gemini Transcribe 1 (備援: Gemini 3.5 Transcribe + VAD) + Gemini 4 Hydrogen',
+    modelName: 'Gemini Transcribe 1 (備援: Gemini 3.5 Transcribe + VAD) + Gemini Helium',
     maxAudioDurationMinutes: 15,
     supportedDataTypes: 'Inputs: audio Output: text + word timestamps',
     locations: 'global',
@@ -411,9 +509,32 @@ function getCustomApiKey(req: express.Request): string | undefined {
 }
 
 // Helper to format API errors into user-friendly responses
-function formatApiError(err: any): { message: string; isAuthError: boolean; status: number; code?: string } {
+function formatApiError(err: any): {
+  message: string;
+  isAuthError: boolean;
+  isBillingError?: boolean;
+  status: number;
+  code?: string;
+} {
   const errMsg = err?.message || String(err || '');
   const status = typeof err?.status === 'number' ? err.status : 500;
+
+  if (
+    status === 402 ||
+    errMsg.includes('402') ||
+    errMsg.toLowerCase().includes('payment_required') ||
+    errMsg.toLowerCase().includes('prepayment credits') ||
+    errMsg.toLowerCase().includes('credits are depleted')
+  ) {
+    return {
+      message:
+        '目前使用的 Google AI Studio 金鑰預付額度已用盡 (402 Payment Required)。請前往 AI Studio 計費頁面儲值，或點擊右上角「設定 API Key」切換其他具備額度的金鑰（或改用 Gemini Platform 金鑰）。',
+      isAuthError: false,
+      isBillingError: true,
+      code: 'PAYMENT_REQUIRED',
+      status: 402,
+    };
+  }
 
   if (
     errMsg.includes('API_KEY_SERVICE_BLOCKED') ||
@@ -1672,6 +1793,9 @@ interface TranscribeJobInput {
   isBinaryUpload: boolean;
   rawAudioBuffer: Buffer | null;
   audioBase64?: string;
+  uploadedFileId?: string;
+  gcsUri?: string;
+  enableDiarization: boolean;
   mimeType: string;
   languageHint?: string;
   offsetSeconds: number;
@@ -1710,7 +1834,7 @@ const transcribeJobs = new Map<string, AsyncTranscribeJob>();
 
 function cleanupExpiredTranscribeJobs() {
   const now = Date.now();
-  const ttlMs = 15 * 60 * 1000;
+  const ttlMs = 30 * 60 * 1000;
   for (const [id, job] of transcribeJobs.entries()) {
     if (now - job.updatedAt > ttlMs) {
       transcribeJobs.delete(id);
@@ -1750,6 +1874,9 @@ function parseTranscribeRequest(req: express.Request): TranscribeJobInput {
   const isBinaryUpload = Buffer.isBuffer(req.body);
   let audioBase64: string | undefined;
   let rawAudioBuffer: Buffer | null = null;
+  let uploadedFileId: string | undefined;
+  let gcsUri: string | undefined;
+  let enableDiarization = true;
   let mimeType = 'audio/mp3';
   let languageHint: string | undefined;
   let offsetSeconds = 0;
@@ -1766,6 +1893,7 @@ function parseTranscribeRequest(req: express.Request): TranscribeJobInput {
     languageHint = typeof q.languageHint === 'string' && q.languageHint ? q.languageHint : undefined;
     offsetSeconds = Number(q.offsetSeconds) || 0;
     generateSummary = q.generateSummary !== 'false';
+    enableDiarization = q.enableDiarization !== 'false';
     audioDuration = Number(q.audioDuration) || 0;
     fileName = typeof q.fileName === 'string' && q.fileName ? q.fileName : undefined;
     sampleType = typeof q.sampleType === 'string' && q.sampleType ? q.sampleType : undefined;
@@ -1779,8 +1907,11 @@ function parseTranscribeRequest(req: express.Request): TranscribeJobInput {
       }
     }
   } else {
+    const body = req.body || {};
     ({
       audioBase64,
+      uploadedFileId,
+      gcsUri,
       mimeType = 'audio/mp3',
       languageHint,
       offsetSeconds = 0,
@@ -1789,13 +1920,21 @@ function parseTranscribeRequest(req: express.Request): TranscribeJobInput {
       fileName,
       sampleType,
       customVocabulary: customVocabularyRaw,
-    } = req.body || {});
+    } = body);
+    if (typeof body.enableDiarization === 'boolean') {
+      enableDiarization = body.enableDiarization;
+    } else if (typeof body.enableDiarization === 'string') {
+      enableDiarization = body.enableDiarization !== 'false';
+    }
   }
 
   return {
     isBinaryUpload,
     rawAudioBuffer,
     audioBase64,
+    uploadedFileId: typeof uploadedFileId === 'string' ? uploadedFileId.trim() || undefined : undefined,
+    gcsUri: typeof gcsUri === 'string' ? gcsUri.trim() || undefined : undefined,
+    enableDiarization,
     mimeType,
     languageHint,
     offsetSeconds,
@@ -1857,7 +1996,23 @@ ${customVocabList.map((term) => `- ${term}`).join('\n')}`
         : '';
 
     const sampleMatch = matchSamplePreset(fileName, sampleType);
-    const hasAudio = Boolean((isBinaryUpload && input.rawAudioBuffer && input.rawAudioBuffer.length > 0) || input.audioBase64);
+    const safeUploadId = sanitizeUploadId(input.uploadedFileId);
+    const pendingUpload = safeUploadId ? pendingUploads.get(safeUploadId) : undefined;
+    const validGcsUri = input.gcsUri && GCS_URI_REGEX.test(input.gcsUri) ? input.gcsUri : undefined;
+
+    if (input.gcsUri && !validGcsUri) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'GCS 雲端路徑格式不正確，請確認格式為 gs://bucket-name/path/to/audio.mp3',
+      };
+    }
+
+    const hasInlineAudio = Boolean(
+      (isBinaryUpload && input.rawAudioBuffer && input.rawAudioBuffer.length > 0) || input.audioBase64
+    );
+    const hasUploadedTempFile = Boolean(pendingUpload?.ready && pendingUpload.assembledPath);
+    const hasAudio = hasInlineAudio || hasUploadedTempFile || Boolean(validGcsUri);
 
     if (!hasAudio && !sampleMatch) {
       return { ok: false, status: 400, error: 'Missing audio payload.' };
@@ -1886,7 +2041,7 @@ ${customVocabList.map((term) => `- ${term}`).join('\n')}`
     let cleanBase64 = isBinaryUpload
       ? (input.rawAudioBuffer ? input.rawAudioBuffer.toString('base64') : '')
       : String(input.audioBase64 || '');
-    if (!isBinaryUpload) {
+    if (!isBinaryUpload && cleanBase64) {
       if (cleanBase64.includes(',')) {
         cleanBase64 = cleanBase64.split(',')[1];
       }
@@ -1894,12 +2049,14 @@ ${customVocabList.map((term) => `- ${term}`).join('\n')}`
     }
 
     // Normalize mimeType
-    let normalizedMime = mimeType || 'audio/mp3';
+    let normalizedMime = mimeType || pendingUpload?.mimeType || 'audio/mp3';
     if (normalizedMime.includes('webm')) normalizedMime = 'audio/webm';
     else if (normalizedMime.includes('wav')) normalizedMime = 'audio/wav';
     else if (normalizedMime.includes('ogg')) normalizedMime = 'audio/ogg';
     else if (normalizedMime.includes('aac')) normalizedMime = 'audio/aac';
+    else if (normalizedMime.includes('flac')) normalizedMime = 'audio/flac';
     else if (normalizedMime.includes('m4a') || normalizedMime.includes('mp4')) normalizedMime = 'audio/mp4';
+    else if (normalizedMime.includes('mpeg') || normalizedMime.includes('mp3')) normalizedMime = 'audio/mp3';
 
     const rawAudioBuffer: Buffer | null = isBinaryUpload
       ? input.rawAudioBuffer
@@ -1913,6 +2070,13 @@ ${customVocabList.map((term) => `- ${term}`).join('\n')}`
     const { client: ai, platform: activePlatform } = createGenAIClient(platformConfig);
     const models = getPlatformModels(activePlatform);
     const isTradChinese = isTraditionalChineseHint(languageHint);
+    let transportMode: 'files_api' | 'gcs_uri' | 'inline_compressed' | 'chunked_wav' = validGcsUri
+      ? 'gcs_uri'
+      : hasUploadedTempFile
+      ? 'files_api'
+      : normalizedMime === 'audio/wav'
+      ? 'chunked_wav'
+      : 'inline_compressed';
 
     // Build shared verbatim transcription prompt
     let transcriptionPrompt = '';
@@ -2097,163 +2261,289 @@ Return ONLY valid JSON: { "segments": [{ "start": number, "end": number, "text":
     const { nativeTerms: nativeVocabTerms, replacements: vocabReplacements } = parseCustomVocabularyEntries(customVocabList);
     const transcribeLanguageCodes = resolveTranscribeLanguageCodes(languageHint);
 
-    // ---------------- PRIMARY ENGINE: gemini-transcribe-1 (v1beta Interactions API, native word-level timestamps) ----------------
+    // ---------------- PRIMARY ENGINE: gemini-transcribe-1 (Interactions API, native word-level timestamps) ----------------
+    // Supports:
+    //   1. Google AI Studio Files API (up to 2 GB / 8 hours single call, auto-cleaned after completion)
+    //   2. Agent Platform GCS URI (gs://bucket/path, up to 2 GB / 8 hours single call)
+    //   3. Direct inline compressed audio (MP3/M4A/AAC/OGG/WebM) or WAV
     let primarySucceeded = false;
-    const canTryPrimaryInteractions =
-      typeof (ai as any)?.interactions?.create === 'function' && activePlatform === 'gemini_api';
+    let diarizationApplied = false;
+    const canTryPrimaryInteractions = typeof (ai as any)?.interactions?.create === 'function';
 
-    if (canTryPrimaryInteractions && cleanBase64) {
-      const runGeminiTranscribe1 = async (enableDiarization: boolean) => {
-        const modeConfig: Record<string, any> = {
-          type: 'verbatim',
-          timestamp_granularities: ['word'],
-        };
-        if (enableDiarization) {
-          modeConfig.diarization_mode = 'speaker';
-        }
-
-        const transcriptionConfig: Record<string, any> = {
-          mode: modeConfig,
-        };
-        if (transcribeLanguageCodes.length > 0) {
-          transcriptionConfig.language_codes = transcribeLanguageCodes;
-        }
-        if (nativeVocabTerms.length > 0) {
-          transcriptionConfig.custom_vocabulary = nativeVocabTerms;
-        }
-
-        return await withTimeout(
-          (ai as any).interactions.create({
-            model: models.primaryTranscribe || 'gemini-transcribe-1',
-            input: [
-              {
-                type: 'audio',
-                data: cleanBase64,
-                mime_type: normalizedMime,
+    let uploadedGeminiFile: { name: string; uri: string; mimeType?: string } | null = null;
+    try {
+      // Upload assembled large temp file to Gemini Files API when running on Google AI Studio
+      if (hasUploadedTempFile && pendingUpload?.assembledPath) {
+        if (activePlatform === 'gemini_api' && typeof (ai as any)?.files?.upload === 'function') {
+          reportStage('正在將大檔上傳至 Gemini Files API（支援最高 2 GB / 8 小時）...');
+          const uploaded = await withTimeout<any>(
+            (ai as any).files.upload({
+              file: pendingUpload.assembledPath,
+              config: {
+                mimeType: normalizedMime,
+                displayName: (fileName || pendingUpload.fileName || 'audio').slice(0, 120),
               },
-            ],
-            generation_config: {
-              transcription_config: transcriptionConfig,
-            },
-            store: false,
-          }),
-          120_000,
-          'gemini-transcribe-1'
-        );
-      };
-
-      const wantDiarization = effectiveDuration <= 890; // Diarization supported up to 15 min
-      let allowDiarization = wantDiarization;
-      const maxPrimaryAttempts = 3;
-
-      for (let attempt = 1; attempt <= maxPrimaryAttempts; attempt++) {
-        try {
-          reportStage(
-            attempt === 1
-              ? 'Gemini Transcribe 1 正在執行原生逐字時間軸辨識...'
-              : `Gemini Transcribe 1 自動重試中（第 ${attempt}/${maxPrimaryAttempts} 次）...`
+            }),
+            240_000,
+            'Gemini Files API upload'
           );
-          console.info(
-            `[Gemini-Transcribe-1] Primary request: ${effectiveDuration.toFixed(2)}s (offset ${timeOffset.toFixed(2)}s, lang=${transcribeLanguageCodes.join(',') || 'auto'}, vocab=${nativeVocabTerms.length}, diarization=${allowDiarization})`
-          );
-          const interaction = await runGeminiTranscribe1(allowDiarization);
-          reportStage('正在解析原生逐字時間戳並組裝 SRT 字幕...');
-          const extracted = extractWordsFromInteraction(interaction);
-          nativeWordCount = extracted.words.length;
 
-          if (extracted.words.length > 0) {
-            const assembled = assembleSrtSegmentsFromWords(
-              extracted.words,
-              extracted.blockTexts,
-              timeOffset,
-              isTradChinese,
-              vocabReplacements
-            );
-            if (assembled.length > 0) {
-              collectedGlobalSegments.push(...assembled);
-              fullTranscript = applyVocabReplacements(
-                extracted.fullText || assembled.map((s) => s.text).join('\n'),
-                vocabReplacements
-              );
-              primarySucceeded = true;
-              engineUsed = 'gemini-transcribe-1';
-              console.info(
-                `[Gemini-Transcribe-1] Success: ${extracted.words.length} native words -> ${assembled.length} zero-drift SRT segments`
-              );
-              break;
-            }
+          // Wait for ACTIVE state if file is still processing
+          let fileState = uploaded?.state;
+          let activeFileObj = uploaded;
+          let pollCount = 0;
+          while (fileState === 'PROCESSING' && pollCount < 40 && uploaded?.name) {
+            reportStage(`Gemini Files API 處理中 (${pollCount * 3}s)...`);
+            await new Promise((r) => setTimeout(r, 3000));
+            activeFileObj = await (ai as any).files.get({ name: uploaded.name });
+            fileState = activeFileObj?.state;
+            pollCount++;
           }
-
-          // If model returned no speech at all, verify against WAV silence detector before falling back
-          if (!extracted.fullText) {
-            const vadCheck = parsedWav ? detectVadAlignmentWindows(parsedWav, 32, 1.8) : null;
-            if (vadCheck?.isSilentAudio) {
-              fullTranscript = '';
-              primarySucceeded = true;
-              engineUsed = 'gemini-transcribe-1';
-              console.info('[Gemini-Transcribe-1] Confirmed silent audio segment (0 words).');
-              break;
-            }
+          if (fileState === 'FAILED') {
+            throw new Error('Gemini Files API 檔案處理失敗，請確認音訊格式是否完整。');
           }
-
-          fallbackReason = extracted.fullText
-            ? 'gemini-transcribe-1 未回傳逐字時間戳，自動切換備援 VAD 短窗引擎'
-            : 'gemini-transcribe-1 未偵測到語音輸出，自動切換備援 VAD 短窗引擎';
-          console.info(`[Gemini-Transcribe-1] ${fallbackReason}`);
-          break;
-        } catch (primaryErr: any) {
-          const errMsg = primaryErr?.message || String(primaryErr || '');
-          const status = primaryErr?.status || primaryErr?.code;
-          const formatted = formatApiError(primaryErr);
-
-          // Immediately surface invalid API key errors without wasting retries
-          if (formatted.isAuthError && (errMsg.includes('API_KEY_INVALID') || errMsg.includes('API key not valid') || errMsg.includes('API_KEY_SERVICE_BLOCKED'))) {
+          if (!activeFileObj?.uri || !activeFileObj?.name) {
+            throw new Error('Gemini Files API 未回傳有效的檔案 URI。');
+          }
+          uploadedGeminiFile = {
+            name: activeFileObj.name,
+            uri: activeFileObj.uri,
+            mimeType: activeFileObj.mimeType || normalizedMime,
+          };
+          transportMode = 'files_api';
+          console.info(`[Gemini Files API] Uploaded ${pendingUpload.assembledSize || 0} bytes -> ${uploadedGeminiFile.name}`);
+        } else {
+          // Gemini Platform does not support Gemini Files API: read temp file if small enough for inline
+          const stat = await fsp.stat(pendingUpload.assembledPath);
+          if (stat.size <= 19 * 1024 * 1024) {
+            const buf = await fsp.readFile(pendingUpload.assembledPath);
+            cleanBase64 = buf.toString('base64');
+            transportMode = 'inline_compressed';
+          } else {
             return {
               ok: false,
-              status: formatted.status,
-              error: formatted.message,
-              code: formatted.code,
-              isAuthError: true,
+              status: 400,
+              error:
+                'Gemini Platform 不支援 Gemini Files API，單檔超過 19 MB 時請切換至 Google AI Studio、使用「GCS 雲端路徑（gs://...）」，或改以自動分段轉錄。',
             };
           }
-
-          // If diarization triggered a 400 error, retry immediately without diarization_mode
-          if (allowDiarization && (status === 400 || errMsg.toLowerCase().includes('diarization') || errMsg.includes('15'))) {
-            console.info(`[Gemini-Transcribe-1] Diarization rejected (${status || '400'}), retrying without diarization...`);
-            allowDiarization = false;
-            continue;
-          }
-
-          const isTransient =
-            status === 429 ||
-            status === 503 ||
-            status === 500 ||
-            status === 504 ||
-            errMsg.includes('429') ||
-            errMsg.includes('503') ||
-            errMsg.includes('UNAVAILABLE') ||
-            errMsg.includes('RESOURCE_EXHAUSTED') ||
-            errMsg.includes('DEADLINE_EXCEEDED');
-
-          if (isTransient && attempt < maxPrimaryAttempts) {
-            const backoffMs = Math.round(1500 * Math.pow(2, attempt - 1) + Math.random() * 400);
-            reportStage(
-              `Gemini Transcribe 1 上游暫時忙碌 (${status || '503'})，將於 ${(backoffMs / 1000).toFixed(1)} 秒後自動重試（第 ${attempt + 1}/${maxPrimaryAttempts} 次）...`
-            );
-            console.info(
-              `[Gemini-Transcribe-1] Transient upstream status (${status || errMsg.slice(0, 80)}), retrying (${attempt}/${maxPrimaryAttempts}) in ${backoffMs}ms...`
-            );
-            await new Promise((r) => setTimeout(r, backoffMs));
-            continue;
-          }
-
-          fallbackReason = `gemini-transcribe-1 暫時不可用 (${status || 'fallback'})，已自動切換備援引擎`;
-          console.info(`[Gemini-Transcribe-1] Falling back to Gemini 3.5 Transcribe + VAD backup pipeline: ${errMsg.slice(0, 220)}`);
-          break;
         }
       }
-    } else if (activePlatform === 'agent_platform') {
-      fallbackReason = 'Agent Platform 模式使用 Gemini 3.5 Transcribe Preview + VAD 管線';
+
+      const audioInputBlock = validGcsUri
+        ? { type: 'audio', uri: validGcsUri, mime_type: normalizedMime }
+        : uploadedGeminiFile
+        ? { type: 'audio', uri: uploadedGeminiFile.uri, mime_type: uploadedGeminiFile.mimeType || normalizedMime }
+        : cleanBase64
+        ? { type: 'audio', data: cleanBase64, mime_type: normalizedMime }
+        : null;
+
+      if (canTryPrimaryInteractions && audioInputBlock) {
+        const dynamicTimeoutMs = Math.max(
+          120_000,
+          Math.min(600_000, Math.round(effectiveDuration * 250) + 120_000)
+        );
+
+        const runGeminiTranscribe1 = async (useDiarization: boolean) => {
+          const modeConfig: Record<string, any> = {
+            type: 'verbatim',
+            timestamp_granularities: ['word'],
+          };
+          if (useDiarization) {
+            modeConfig.diarization_mode = 'speaker';
+          }
+
+          const transcriptionConfig: Record<string, any> = {
+            mode: modeConfig,
+          };
+          if (transcribeLanguageCodes.length > 0) {
+            transcriptionConfig.language_codes = transcribeLanguageCodes;
+          }
+          if (nativeVocabTerms.length > 0) {
+            transcriptionConfig.custom_vocabulary = nativeVocabTerms;
+          }
+
+          return await withTimeout(
+            (ai as any).interactions.create({
+              model: models.primaryTranscribe || 'gemini-transcribe-1',
+              input: [audioInputBlock],
+              generation_config: {
+                transcription_config: transcriptionConfig,
+              },
+              store: false,
+            }),
+            dynamicTimeoutMs,
+            'gemini-transcribe-1'
+          );
+        };
+
+        // Respect explicit user toggle; also respect Gemini Transcribe 1's 15-minute diarization ceiling
+        const wantDiarization = Boolean(input.enableDiarization) && effectiveDuration <= 895;
+        let allowDiarization = wantDiarization;
+        const maxPrimaryAttempts = 3;
+
+        for (let attempt = 1; attempt <= maxPrimaryAttempts; attempt++) {
+          try {
+            const transportLabel =
+              transportMode === 'files_api'
+                ? 'Files API 整檔直傳'
+                : transportMode === 'gcs_uri'
+                ? 'GCS 雲端路徑直傳'
+                : transportMode === 'inline_compressed'
+                ? '壓縮音訊直傳'
+                : '高保真音訊';
+            reportStage(
+              attempt === 1
+                ? `Gemini Transcribe 1（${transportLabel}）正在執行原生逐字時間軸辨識${allowDiarization ? '（含人聲標註）' : ''}...`
+                : `Gemini Transcribe 1 自動重試中（第 ${attempt}/${maxPrimaryAttempts} 次）...`
+            );
+            console.info(
+              `[Gemini-Transcribe-1] Primary request (${transportMode}): ${effectiveDuration.toFixed(2)}s (offset ${timeOffset.toFixed(2)}s, lang=${transcribeLanguageCodes.join(',') || 'auto'}, vocab=${nativeVocabTerms.length}, diarization=${allowDiarization}, timeout=${Math.round(dynamicTimeoutMs / 1000)}s)`
+            );
+            const interaction = await runGeminiTranscribe1(allowDiarization);
+            reportStage('正在解析原生逐字時間戳並組裝 SRT 字幕...');
+            const extracted = extractWordsFromInteraction(interaction);
+            nativeWordCount = extracted.words.length;
+
+            if (extracted.words.length > 0) {
+              const assembled = assembleSrtSegmentsFromWords(
+                extracted.words,
+                extracted.blockTexts,
+                timeOffset,
+                isTradChinese,
+                vocabReplacements
+              );
+              if (assembled.length > 0) {
+                collectedGlobalSegments.push(...assembled);
+                fullTranscript = applyVocabReplacements(
+                  extracted.fullText || assembled.map((s) => s.text).join('\n'),
+                  vocabReplacements
+                );
+                primarySucceeded = true;
+                diarizationApplied = allowDiarization;
+                engineUsed = 'gemini-transcribe-1';
+                console.info(
+                  `[Gemini-Transcribe-1] Success (${transportMode}): ${extracted.words.length} native words -> ${assembled.length} zero-drift SRT segments`
+                );
+                break;
+              }
+            }
+
+            // If model returned no speech at all, verify against WAV silence detector before falling back
+            if (!extracted.fullText) {
+              const vadCheck = parsedWav ? detectVadAlignmentWindows(parsedWav, 32, 1.8) : null;
+              if (vadCheck?.isSilentAudio) {
+                fullTranscript = '';
+                primarySucceeded = true;
+                diarizationApplied = allowDiarization;
+                engineUsed = 'gemini-transcribe-1';
+                console.info('[Gemini-Transcribe-1] Confirmed silent audio segment (0 words).');
+                break;
+              }
+            }
+
+            fallbackReason = extracted.fullText
+              ? 'gemini-transcribe-1 未回傳逐字時間戳，自動切換備援引擎'
+              : 'gemini-transcribe-1 未偵測到語音輸出，自動切換備援引擎';
+            console.info(`[Gemini-Transcribe-1] ${fallbackReason}`);
+            break;
+          } catch (primaryErr: any) {
+            const errMsg = primaryErr?.message || String(primaryErr || '');
+            const status = primaryErr?.status || primaryErr?.code;
+            const formatted = formatApiError(primaryErr);
+
+            // Immediately surface invalid API key errors without wasting retries
+            if (
+              formatted.isAuthError &&
+              (errMsg.includes('API_KEY_INVALID') ||
+                errMsg.includes('API key not valid') ||
+                (activePlatform === 'gemini_api' && errMsg.includes('API_KEY_SERVICE_BLOCKED')))
+            ) {
+              return {
+                ok: false,
+                status: formatted.status,
+                error: formatted.message,
+                code: formatted.code,
+                isAuthError: true,
+              };
+            }
+
+            const isEndpointUnsupported =
+              status === 404 ||
+              status === 501 ||
+              errMsg.includes('UNIMPLEMENTED') ||
+              errMsg.toLowerCase().includes('not supported') ||
+              errMsg.toLowerCase().includes('not found');
+
+            // If diarization triggered a 400 error (e.g., audio > 15 min on GCS URI), retry immediately without diarization
+            if (
+              allowDiarization &&
+              !isEndpointUnsupported &&
+              (status === 400 || errMsg.toLowerCase().includes('diarization') || errMsg.includes('15'))
+            ) {
+              console.info(`[Gemini-Transcribe-1] Diarization rejected (${status || '400'}), retrying without diarization...`);
+              allowDiarization = false;
+              continue;
+            }
+
+            const isTransient =
+              status === 429 ||
+              status === 503 ||
+              status === 500 ||
+              status === 504 ||
+              errMsg.includes('429') ||
+              errMsg.includes('503') ||
+              errMsg.includes('UNAVAILABLE') ||
+              errMsg.includes('RESOURCE_EXHAUSTED') ||
+              errMsg.includes('DEADLINE_EXCEEDED');
+
+            if (isTransient && attempt < maxPrimaryAttempts) {
+              const backoffMs = Math.round(1500 * Math.pow(2, attempt - 1) + Math.random() * 400);
+              reportStage(
+                `Gemini Transcribe 1 上游暫時忙碌 (${status || '503'})，將於 ${(backoffMs / 1000).toFixed(1)} 秒後自動重試（第 ${attempt + 1}/${maxPrimaryAttempts} 次）...`
+              );
+              console.info(
+                `[Gemini-Transcribe-1] Transient upstream status (${status || errMsg.slice(0, 80)}), retrying (${attempt}/${maxPrimaryAttempts}) in ${backoffMs}ms...`
+              );
+              await new Promise((r) => setTimeout(r, backoffMs));
+              continue;
+            }
+
+            // If URI-based request (Files API / GCS) failed completely and no inline audio is available for VAD fallback, surface clear error
+            if ((uploadedGeminiFile || validGcsUri) && !cleanBase64 && !parsedWav) {
+              return {
+                ok: false,
+                status: formatted.status || 500,
+                error:
+                  validGcsUri
+                    ? `GCS 雲端路徑轉錄失敗：${formatted.message}（請確認此 GCP 專案憑證具備 ${validGcsUri} 的讀取權限且檔案格式正確）`
+                    : `Files API 整檔轉錄失敗：${formatted.message}`,
+                code: formatted.code,
+                isAuthError: formatted.isAuthError,
+              };
+            }
+
+            fallbackReason = `gemini-transcribe-1 暫時不可用 (${status || 'fallback'})，已自動切換備援引擎`;
+            console.info(
+              `[Gemini-Transcribe-1] (${activePlatform}) Falling back to ${models.transcribe} + VAD backup pipeline: ${errMsg.slice(0, 220)}`
+            );
+            break;
+          }
+        }
+      }
+    } finally {
+      // Immediately clean up remote Gemini Files API file and local assembled temp file
+      if (uploadedGeminiFile?.name && typeof (ai as any)?.files?.delete === 'function') {
+        try {
+          await (ai as any).files.delete({ name: uploadedGeminiFile.name });
+          console.info(`[Gemini Files API] Cleaned up remote file: ${uploadedGeminiFile.name}`);
+        } catch (delErr: any) {
+          console.warn(`[Gemini Files API] Cleanup notice (${uploadedGeminiFile.name}):`, delErr?.message || delErr);
+        }
+      }
+      if (safeUploadId) {
+        await cleanupPendingUpload(safeUploadId);
+      }
     }
 
     // ---------------- BACKUP ENGINE: Sample-Accurate PCM16 VAD Short-Window Pipeline (gemini-3.5-transcribe) ----------------
@@ -2476,17 +2766,18 @@ Return ONLY valid JSON: { "segments": [{ "start": number, "end": number, "text":
       const start = Number(Math.max(timeOffset, seg.start).toFixed(3));
       const end = Number(Math.max(start + 0.12, seg.end).toFixed(3));
       const rawText = String(seg.text || '').trim();
-      const rawSpeaker =
-        seg.speaker ||
-        (sampleMatch
-          ? idx % 2 === 0
-            ? '主持人'
-            : '專家來賓'
-          : engineUsed === 'gemini-transcribe-1'
-          ? isTradChinese
-            ? '發言者 1'
-            : 'Speaker 1'
-          : `發言者 ${(idx % 2) + 1}`);
+      const rawSpeaker = !input.enableDiarization
+        ? undefined
+        : seg.speaker ||
+          (sampleMatch
+            ? idx % 2 === 0
+              ? '主持人'
+              : '專家來賓'
+            : engineUsed === 'gemini-transcribe-1'
+            ? isTradChinese
+              ? '發言者 1'
+              : 'Speaker 1'
+            : `發言者 ${(idx % 2) + 1}`);
       return {
         id: idx + 1,
         start,
@@ -2494,7 +2785,7 @@ Return ONLY valid JSON: { "segments": [{ "start": number, "end": number, "text":
         startTimeStr: formatSecondsToSrt(start),
         endTimeStr: formatSecondsToSrt(end),
         text: isTradChinese ? s2tw(rawText) : rawText,
-        speaker: isTradChinese ? s2tw(rawSpeaker) : rawSpeaker,
+        ...(rawSpeaker ? { speaker: isTradChinese ? s2tw(rawSpeaker) : rawSpeaker } : {}),
       };
     });
 
@@ -2600,6 +2891,8 @@ Return ONLY valid JSON matching the schema.`;
         nativeWordCount,
         vadWindowCount,
         fallbackReason,
+        transportMode,
+        diarizationApplied,
       },
     };
   } catch (error: any) {
@@ -2616,6 +2909,99 @@ Return ONLY valid JSON matching the schema.`;
 }
 
 /**
+ * 0. Chunked Large-File Upload Assembly Endpoint (bypasses Cloud Run 32 MB single-request limit)
+ * Browser uploads 8 MB raw binary chunks; server assembles into a temp file for Gemini Files API.
+ */
+app.post('/api/upload-chunk', async (req, res) => {
+  try {
+    cleanupExpiredUploads();
+    const uploadId = sanitizeUploadId(String(req.query.uploadId || ''));
+    const chunkIndex = Number(req.query.chunkIndex);
+    const totalChunks = Number(req.query.totalChunks);
+    const fileName = typeof req.query.fileName === 'string' ? req.query.fileName.slice(0, 180) : 'audio';
+    const mimeType = typeof req.query.mimeType === 'string' && req.query.mimeType ? req.query.mimeType : 'audio/mp3';
+
+    if (!uploadId) {
+      return res.status(400).json({ error: '無效的 uploadId 格式。' });
+    }
+    if (!Number.isInteger(chunkIndex) || !Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 300 || chunkIndex < 0 || chunkIndex >= totalChunks) {
+      return res.status(400).json({ error: '無效的分片索引或總分片數。' });
+    }
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ error: '分片內容為空。' });
+    }
+
+    await ensureUploadTmpDir();
+
+    let record = pendingUploads.get(uploadId);
+    if (!record) {
+      record = {
+        uploadId,
+        fileName,
+        mimeType,
+        totalChunks,
+        receivedChunks: new Set<number>(),
+        ready: false,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      pendingUploads.set(uploadId, record);
+    }
+
+    const partPath = path.join(UPLOAD_TMP_DIR, `${uploadId}.part_${chunkIndex}`);
+    await fsp.writeFile(partPath, req.body);
+    record.receivedChunks.add(chunkIndex);
+    record.updatedAt = Date.now();
+
+    if (record.receivedChunks.size === record.totalChunks) {
+      const assembledPath = path.join(UPLOAD_TMP_DIR, `${uploadId}.assembled`);
+      const writeStream = fs.createWriteStream(assembledPath);
+      let assembledSize = 0;
+
+      for (let i = 0; i < record.totalChunks; i++) {
+        const pPath = path.join(UPLOAD_TMP_DIR, `${uploadId}.part_${i}`);
+        const buf = await fsp.readFile(pPath);
+        assembledSize += buf.length;
+        await new Promise<void>((resolve, reject) => {
+          writeStream.write(buf, (err) => (err ? reject(err) : resolve()));
+        });
+        await fsp.unlink(pPath).catch(() => {});
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        writeStream.end(() => resolve());
+        writeStream.on('error', reject);
+      });
+
+      record.assembledPath = assembledPath;
+      record.assembledSize = assembledSize;
+      record.ready = true;
+      record.updatedAt = Date.now();
+
+      return res.json({
+        uploadId,
+        ready: true,
+        receivedChunks: record.receivedChunks.size,
+        totalChunks: record.totalChunks,
+        assembledSize,
+        fileName: record.fileName,
+        mimeType: record.mimeType,
+      });
+    }
+
+    return res.json({
+      uploadId,
+      ready: false,
+      receivedChunks: record.receivedChunks.size,
+      totalChunks: record.totalChunks,
+    });
+  } catch (err: any) {
+    console.error('Chunk upload error:', err);
+    return res.status(500).json({ error: `大檔分片上傳失敗：${err?.message || '伺服器寫入錯誤'}` });
+  }
+});
+
+/**
  * 1A. Async Transcription Job Submission (prevents Cloud Run / reverse-proxy 502/504 gateway timeouts)
  * Returns 202 Accepted with jobId immediately (<50ms) while transcription runs in the background.
  */
@@ -2624,10 +3010,19 @@ app.post('/api/transcribe-job', (req, res) => {
     cleanupExpiredTranscribeJobs();
     const input = parseTranscribeRequest(req);
     const sampleMatch = matchSamplePreset(input.fileName, input.sampleType);
+    const safeUploadId = sanitizeUploadId(input.uploadedFileId);
+    const hasUploadedFile = Boolean(safeUploadId && pendingUploads.get(safeUploadId)?.ready);
+    const hasGcsUri = Boolean(input.gcsUri && GCS_URI_REGEX.test(input.gcsUri));
     const hasAudio = Boolean(
-      (input.isBinaryUpload && input.rawAudioBuffer && input.rawAudioBuffer.length > 0) || input.audioBase64
+      (input.isBinaryUpload && input.rawAudioBuffer && input.rawAudioBuffer.length > 0) ||
+        input.audioBase64 ||
+        hasUploadedFile ||
+        hasGcsUri
     );
 
+    if (input.gcsUri && !hasGcsUri) {
+      return res.status(400).json({ error: 'GCS 雲端路徑格式不正確，請使用 gs://bucket-name/file.mp3 格式。' });
+    }
     if (!hasAudio && !sampleMatch) {
       return res.status(400).json({ error: 'Missing audio payload.' });
     }
@@ -2637,7 +3032,11 @@ app.post('/api/transcribe-job', (req, res) => {
     const job: AsyncTranscribeJob = {
       id: jobId,
       status: 'processing',
-      stage: '已收到音訊，正在啟動 Gemini Transcribe 1 原生逐字辨識...',
+      stage: hasUploadedFile
+        ? '已完成大檔組裝，準備透過 Gemini Files API 進行辨識...'
+        : hasGcsUri
+        ? '正在提交 GCS 雲端路徑給 Gemini Transcribe 1...'
+        : '已收到音訊，正在啟動 Gemini Transcribe 1 原生逐字辨識...',
       createdAt: now,
       updatedAt: now,
     };
@@ -2814,13 +3213,20 @@ const TRANSLATE_RESPONSE_SCHEMA = {
     type: Type.OBJECT,
     properties: {
       id: { type: Type.INTEGER },
+      anchor: { type: Type.STRING },
       text: { type: Type.STRING },
     },
-    required: ['id', 'text'],
+    required: ['id', 'anchor', 'text'],
   },
 };
 
-function parseTranslationArrayJson(rawText: string): Array<{ id: number; text: string }> | null {
+interface RawTranslatedEntry {
+  id: number;
+  anchor?: string;
+  text: string;
+}
+
+function parseTranslationArrayJson(rawText: string): RawTranslatedEntry[] | null {
   const cleanJson = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
   const tryParse = (s: string) => {
     try {
@@ -2837,6 +3243,28 @@ function parseTranslationArrayJson(rawText: string): Array<{ id: number; text: s
     return tryParse(matchArr[0]);
   }
   return null;
+}
+
+function isAnchorAligned(returnedAnchor: string | undefined, sourceText: string): boolean {
+  const srcNorm = String(sourceText || '').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
+  if (!srcNorm) return true;
+  const ancNorm = String(returnedAnchor || '').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
+  if (!ancNorm) return false;
+  const checkLen = Math.min(ancNorm.length, srcNorm.length, 8);
+  if (checkLen === 0) return false;
+  if (srcNorm.startsWith(ancNorm.slice(0, checkLen))) return true;
+  // Also accept if the first whitespace-delimited token matches verbatim (handles punctuation/contraction tweaks)
+  const srcFirstWord = String(sourceText || '')
+    .trim()
+    .split(/\s+/)[0]
+    ?.replace(/[^\p{L}\p{N}]/gu, '')
+    .toLowerCase();
+  const ancFirstWord = String(returnedAnchor || '')
+    .trim()
+    .split(/\s+/)[0]
+    ?.replace(/[^\p{L}\p{N}]/gu, '')
+    .toLowerCase();
+  return Boolean(srcFirstWord && ancFirstWord && srcFirstWord === ancFirstWord);
 }
 
 async function executeTranslationPipeline(
@@ -2895,7 +3323,7 @@ async function executeTranslationPipeline(
       text: String(s.text || ''),
     }));
 
-    const BATCH_SIZE = 90;
+    const BATCH_SIZE = 50;
     const batches: Array<{
       index: number;
       items: Array<{ id: number; text: string }>;
@@ -2915,7 +3343,7 @@ async function executeTranslationPipeline(
     let completedBatches = 0;
     let completedSegments = 0;
     // Sticky model: once batch 1 discovers the fastest healthy model, subsequent batches start directly on it
-    let stickyModel = models.general || 'gemini-4-hydrogen';
+    let stickyModel = models.general || 'gemini-helium';
 
     const reportProgress = (stage: string) => {
       try {
@@ -2930,32 +3358,83 @@ async function executeTranslationPipeline(
       }
     };
 
-    const matchParsedTranslations = (
-      parsed: Array<{ id: number; text: string }> | null,
+    /**
+     * Strict 1-to-1 row alignment validator:
+     * 1. Exact item count (no merged/skipped/extra lines).
+     * 2. 100% of expected IDs present with non-empty translated text.
+     * 3. Verbatim source anchor check: >= 92% overall match AND zero runs of 2+ consecutive mismatches
+     *    (a merged line causes cascading anchor mismatches from the merge point onward, which is caught 100%).
+     */
+    const validateAndExtractTranslations = (
+      parsed: RawTranslatedEntry[] | null,
       items: Array<{ id: number; text: string }>,
-      minCoverage = 0.85
-    ): Array<{ id: number; text: string }> | null => {
-      if (!parsed || parsed.length === 0) return null;
-      const byId = new Map<number, string>();
+      requireStrictAnchor = true
+    ): { ok: boolean; results?: Array<{ id: number; text: string }>; reason?: string } => {
+      if (!parsed || parsed.length === 0) {
+        return { ok: false, reason: '模型未回傳有效的 JSON 翻譯陣列' };
+      }
+      if (parsed.length !== items.length) {
+        return {
+          ok: false,
+          reason: `翻譯筆數不符（預期 ${items.length} 句，實際回傳 ${parsed.length} 句，疑似發生跨行合併或漏譯）`,
+        };
+      }
+
+      const byId = new Map<number, RawTranslatedEntry>();
       for (const entry of parsed) {
         if (entry && typeof entry.id === 'number' && typeof entry.text === 'string' && entry.text.trim()) {
-          byId.set(entry.id, entry.text.trim());
+          byId.set(entry.id, {
+            id: entry.id,
+            anchor: typeof entry.anchor === 'string' ? entry.anchor : '',
+            text: entry.text.trim(),
+          });
         }
       }
-      if (byId.size < items.length && parsed.length === items.length) {
-        items.forEach((orig, idx) => {
-          if (!byId.has(orig.id) && typeof parsed[idx]?.text === 'string' && parsed[idx].text.trim()) {
-            byId.set(orig.id, parsed[idx].text.trim());
+
+      if (byId.size !== items.length) {
+        return {
+          ok: false,
+          reason: `翻譯 ID 覆蓋不完整（預期 ${items.length} 筆不重複 ID，實際吻合 ${byId.size} 筆）`,
+        };
+      }
+
+      let alignedCount = 0;
+      let consecutiveMismatch = 0;
+      let maxConsecutiveMismatch = 0;
+
+      for (const orig of items) {
+        const entry = byId.get(orig.id);
+        if (!entry) {
+          return { ok: false, reason: `缺少字幕 ID #${orig.id} 的譯文` };
+        }
+        if (isAnchorAligned(entry.anchor, orig.text)) {
+          alignedCount++;
+          consecutiveMismatch = 0;
+        } else {
+          consecutiveMismatch++;
+          if (consecutiveMismatch > maxConsecutiveMismatch) {
+            maxConsecutiveMismatch = consecutiveMismatch;
           }
-        });
+        }
       }
-      if (byId.size / items.length >= minCoverage) {
-        return items.map((orig) => ({
+
+      if (requireStrictAnchor) {
+        const alignRatio = alignedCount / items.length;
+        if (maxConsecutiveMismatch >= 2 || alignRatio < 0.92) {
+          return {
+            ok: false,
+            reason: `偵測到跨行合併或位移錯位（錨點吻合率 ${Math.round(alignRatio * 100)}%，連續錯位 ${maxConsecutiveMismatch} 句）`,
+          };
+        }
+      }
+
+      return {
+        ok: true,
+        results: items.map((orig) => ({
           id: orig.id,
-          text: byId.get(orig.id) || orig.text,
-        }));
-      }
-      return null;
+          text: byId.get(orig.id)!.text,
+        })),
+      };
     };
 
     const translateChunkRecursive = async (
@@ -2965,6 +3444,29 @@ async function executeTranslationPipeline(
       batchLabel: string,
       depth = 0
     ): Promise<Array<{ id: number; text: string }>> => {
+      // Lightweight flash-lite models are much more accurate at 1:1 row alignment on <= 30 lines
+      if (stickyModel.includes('flash-lite') && items.length > 30 && depth === 0) {
+        const mid = Math.ceil(items.length / 2);
+        const left = items.slice(0, mid);
+        const right = items.slice(mid);
+        const leftRes = await translateChunkRecursive(
+          left,
+          contextPrev,
+          right.slice(0, 2).map((s) => s.text),
+          `${batchLabel} (1/2)`,
+          depth + 1
+        );
+        await new Promise((r) => setTimeout(r, 600));
+        const rightRes = await translateChunkRecursive(
+          right,
+          left.slice(-2).map((s) => s.text),
+          contextNext,
+          `${batchLabel} (2/2)`,
+          depth + 1
+        );
+        return [...leftRes, ...rightRes];
+      }
+
       const contextBlock =
         contextPrev.length > 0 || contextNext.length > 0
           ? `\nRead-only surrounding context (DO NOT include in output JSON):\n${
@@ -2972,25 +3474,43 @@ async function executeTranslationPipeline(
             }${contextNext.length > 0 ? `After: ${contextNext.join(' ')}\n` : ''}`
           : '';
 
-      // Compact numbered input saves ~40% tokens vs verbose JSON array
       const compactInputLines = items.map((it) => `[${it.id}] ${it.text}`).join('\n');
+      const exampleLine10 = isTradChinese
+        ? '不管怎樣，我們繼續，因為這份簡報是'
+        : `natural ${targetLanguageName} translation of line 10 words only`;
+      const exampleLine11 = isTradChinese
+        ? '關於 IT 維運的。'
+        : `natural ${targetLanguageName} translation of line 11 words only`;
 
       const prompt = `You are a professional subtitle translator and localization specialist.
 Translate EVERY numbered subtitle line below into natural, accurate "${targetLanguageName}" (language code: ${targetLanguage}).
 
-STRICT RULES:
-1. Return a JSON array with EXACTLY ${items.length} objects, matching each line's integer "id".
-2. Translate naturally for subtitle readability while preserving proper nouns, product names, and technical acronyms (e.g. NetScout, AIOps, SIEM, SOAR, API).
-3. NEVER prefix translations with "[${targetLanguageName}]" or leave English untranslated unless it is a proper noun/acronym.
-${isTradChinese ? '4. 【強制正體繁體中文】：所有中文字元必須使用臺灣標準正體繁體中文（zh-TW），嚴格禁止任何簡體字。\n' : ''}${vocabDirective}${contextBlock}
+STRICT 1-TO-1 ALIGNMENT RULES (CRITICAL):
+1. Return a JSON array with EXACTLY ${items.length} objects in the EXACT same order, matching every input integer "id".
+2. NEVER merge, combine, split, skip, or reorder adjacent lines. If a sentence is split across two subtitle lines (e.g. line [k] ends mid-sentence and line [k+1] continues it), translate ONLY the exact words present in line [k] for item [k], and translate ONLY the words present in line [k+1] for item [k+1].
+3. For EVERY item, set "anchor" to the EXACT first 2–3 words (or first 4–6 characters for CJK) copied VERBATIM from input line [id] BEFORE translating it into "text".
+4. Preserve proper nouns, product names, and technical acronyms (e.g. NetScout, AIOps, SIEM, SOAR, API).
+5. NEVER prefix translations with "[${targetLanguageName}]" or leave source language untranslated unless it is a proper noun/acronym.
+${isTradChinese ? '6. 【強制正體繁體中文】：所有中文字元必須使用臺灣標準正體繁體中文（zh-TW），嚴格禁止任何簡體字。\n' : ''}
+Example of CORRECT cross-line split handling (DO NOT merge):
+Input:
+[10] Anyway, let's move on because this presentation is
+[11] about IT operations.
+Output:
+[
+  {"id": 10, "anchor": "Anyway, let's", "text": "${exampleLine10}"},
+  {"id": 11, "anchor": "about IT", "text": "${exampleLine11}"}
+]
+${vocabDirective}${contextBlock}
 Input lines (${items.length} items):
 ${compactInputLines}
 
-Return ONLY valid JSON matching: [{"id": number, "text": string}].`;
+Return ONLY valid JSON matching: [{"id": number, "anchor": string, "text": string}].`;
 
       let lastErr: any = null;
       let wasUpstreamBusy = false;
       let wasRateLimited = false;
+      let wasAlignmentDrift = false;
 
       try {
         const response = await generateContentWithRetry(
@@ -3018,11 +3538,13 @@ Return ONLY valid JSON matching: [{"id": number, "text": string}].`;
         }
 
         const parsed = parseTranslationArrayJson(response.text?.trim() || '');
-        const matched = matchParsedTranslations(parsed, items, 0.85);
-        if (matched) {
-          return matched;
+        const check = validateAndExtractTranslations(parsed, items, true);
+        if (check.ok && check.results) {
+          return check.results;
         }
-        lastErr = new Error('模型未回傳完整有效的 JSON 翻譯陣列');
+        wasAlignmentDrift = true;
+        console.info(`[Translate Alignment] ${batchLabel} (${stickyModel}): ${check.reason}`);
+        lastErr = new Error(check.reason || '字幕對齊檢驗未通過');
       } catch (err: any) {
         lastErr = err;
         const msg = String(err?.message || '');
@@ -3036,12 +3558,16 @@ Return ONLY valid JSON matching: [{"id": number, "text": string}].`;
           msg.includes('UNAVAILABLE');
       }
 
-      // Only split in half for truncation / parse / timeout issues (NOT 503/429 spikes)
-      if (!wasUpstreamBusy && items.length > 25 && depth < 2) {
+      // Split in half for alignment drift, merge detection, JSON truncation, or parse failure (NOT 503/429 spikes)
+      if (!wasUpstreamBusy && items.length > 10 && depth < 3) {
         const mid = Math.ceil(items.length / 2);
         const left = items.slice(0, mid);
         const right = items.slice(mid);
-        reportProgress(`${batchLabel} 內容較長，自動拆分為兩段重試...`);
+        reportProgress(
+          wasAlignmentDrift
+            ? `${batchLabel} 偵測到句數位移，自動拆分細化以確保 100% 逐句對齊...`
+            : `${batchLabel} 內容較長，自動拆分為兩段重試...`
+        );
         const leftRes = await translateChunkRecursive(
           left,
           contextPrev,
@@ -3049,6 +3575,7 @@ Return ONLY valid JSON matching: [{"id": number, "text": string}].`;
           `${batchLabel} (上)`,
           depth + 1
         );
+        await new Promise((r) => setTimeout(r, 600));
         const rightRes = await translateChunkRecursive(
           right,
           left.slice(-2).map((s) => s.text),
@@ -3061,7 +3588,7 @@ Return ONLY valid JSON matching: [{"id": number, "text": string}].`;
 
       // Smart rotation rescue with cooldown (waits longer on 429 so per-minute RPM bucket replenishes)
       const rescueModels = Array.from(
-        new Set(['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.7-flash', 'gemini-3.8-flash'])
+        new Set(['gemini-3.5-flash', 'gemini-3.7-flash', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'])
       );
       const rescueAi = new GoogleGenAI({
         apiKey: platformConfig.apiKey || process.env.GEMINI_API_KEY || '',
@@ -3071,6 +3598,30 @@ Return ONLY valid JSON matching: [{"id": number, "text": string}].`;
 
       for (let rIdx = 0; rIdx < rescueModels.length; rIdx++) {
         const rescueModel = rescueModels[rIdx];
+        // If we are about to rescue with flash-lite on a large chunk (> 25), split recursively first
+        if (rescueModel.includes('flash-lite') && items.length > 25 && depth < 3) {
+          stickyModel = rescueModel;
+          const mid = Math.ceil(items.length / 2);
+          const left = items.slice(0, mid);
+          const right = items.slice(mid);
+          const leftRes = await translateChunkRecursive(
+            left,
+            contextPrev,
+            right.slice(0, 2).map((s) => s.text),
+            `${batchLabel} (上)`,
+            depth + 1
+          );
+          await new Promise((r) => setTimeout(r, 600));
+          const rightRes = await translateChunkRecursive(
+            right,
+            left.slice(-2).map((s) => s.text),
+            contextNext,
+            `${batchLabel} (下)`,
+            depth + 1
+          );
+          return [...leftRes, ...rightRes];
+        }
+
         const waitMs = wasRateLimited && rIdx === 0 ? 12_000 : (rIdx + 1) * 3000 + Math.round(Math.random() * 500);
         reportProgress(
           wasRateLimited && rIdx === 0
@@ -3095,11 +3646,14 @@ Return ONLY valid JSON matching: [{"id": number, "text": string}].`;
             rescueModel
           );
           const parsed = parseTranslationArrayJson(rescueRes.text?.trim() || '');
-          const matched = matchParsedTranslations(parsed, items, 0.8);
-          if (matched) {
+          // Require 100% exact count & ID match + strict anchor check (relax anchor only on final small chunk <= 10 at max depth)
+          const check = validateAndExtractTranslations(parsed, items, !(items.length <= 10 && rIdx === rescueModels.length - 1));
+          if (check.ok && check.results) {
             stickyModel = rescueModel;
-            return matched;
+            return check.results;
           }
+          console.info(`[Translate Rescue Alignment] ${batchLabel} (${rescueModel}): ${check.reason}`);
+          lastErr = new Error(check.reason || '字幕對齊檢驗未通過');
         } catch (rescueErr: any) {
           lastErr = rescueErr;
           const rMsg = String(rescueErr?.message || '');
@@ -3188,7 +3742,7 @@ app.post('/api/translate-job', (req, res) => {
 
     const platformConfig = getPlatformConfigFromReq(req);
     const totalSegments = body.segments.length;
-    const totalBatches = Math.max(1, Math.ceil(totalSegments / 90));
+    const totalBatches = Math.max(1, Math.ceil(totalSegments / 50));
     const jobId = `tr_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
     const now = Date.now();
     const job: AsyncTranslateJob = {
@@ -3456,6 +4010,7 @@ CRITICAL QUALITY RULES:
 4. actionItems：依據內容整理 2～5 條具體可執行的後續行動或重點提醒（若原文純屬知識分享，可整理成聽眾／團隊的實務導入建議）。
 5. chapters：依時間先後劃分 3～8 個涵蓋全片的主題章節；每個章節的 timestamp（秒數）與 timestampStr（HH:MM:SS）必須嚴格對應逐字稿中的實際時間點，並附上有意義的中文標題與簡短說明。
 6. keywords：提供 4～8 個與內容高度相關的專業關鍵字標籤。
+7. 【純文字格式規範】：所有欄位內容請輸出乾淨純文字，嚴格禁止使用任何 Markdown 語法符號（如 **粗體**、*斜體*、# 標題、> 引用、\`反引號\` 等），僅保留章節的 timestampStr 時間戳記欄位。
 ${vocabDirective}${customPrompt ? `Special instructions: ${customPrompt}\n` : ''}
 Transcript:
 """
@@ -3478,14 +4033,14 @@ Return ONLY valid JSON with keys: executiveSummary, keyPoints, actionItems, chap
     };
 
     let summary: any = null;
-    let modelUsed = models.general || 'gemini-4-hydrogen';
+    let modelUsed = models.general || 'gemini-helium';
     let lastError: any = null;
 
     try {
       const response = await generateContentWithRetry(
         ai,
         {
-          model: models.general || 'gemini-4-hydrogen',
+          model: models.general || 'gemini-helium',
           contents: prompt,
           config: {
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -3558,6 +4113,23 @@ Return ONLY valid JSON with keys: executiveSummary, keyPoints, actionItems, chap
       };
     }
 
+    const stripMarkdown = (text: any): string =>
+      String(text || '')
+        .replace(/```[a-zA-Z0-9_-]*\n?/g, '')
+        .replace(/`([^`]+)`/g, '$1')
+        .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+        .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+        .replace(/__([^_\n]+)__/g, '$1')
+        .replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '$1')
+        .replace(/~~([^~\n]+)~~/g, '$1')
+        .replace(/^\s*#{1,6}\s+/gm, '')
+        .replace(/^\s*>\s?/gm, '')
+        .replace(/^\s*[-*+]\s+\[[ xX]\]\s+/gm, '')
+        .replace(/^\s*[-*+]\s+/gm, '')
+        .replace(/^\s*---+\s*$/gm, '')
+        .trim();
+
     const normalizedChapters = Array.isArray(summary.chapters)
       ? summary.chapters
           .filter((ch: any) => ch && (ch.title || ch.description))
@@ -3567,29 +4139,31 @@ Return ONLY valid JSON with keys: executiveSummary, keyPoints, actionItems, chap
                 ? Math.max(0, ch.timestamp)
                 : firstSegStart;
             return {
-              title: String(ch.title || '章節重點').trim(),
+              title: stripMarkdown(ch.title || '章節重點') || '章節重點',
               timestamp: Number(ts.toFixed(2)),
               timestampStr: formatSecondsToClock(ts),
-              description: String(ch.description || '').trim(),
+              description: stripMarkdown(ch.description || ''),
             };
           })
           .sort((a: any, b: any) => a.timestamp - b.timestamp)
       : [];
 
     summary = {
-      executiveSummary: String(summary.executiveSummary || '').trim(),
+      executiveSummary: stripMarkdown(summary.executiveSummary || ''),
       keyPoints: Array.isArray(summary.keyPoints)
-        ? summary.keyPoints.map((k: any) => String(k || '').trim()).filter(Boolean)
+        ? summary.keyPoints.map((k: any) => stripMarkdown(k)).filter(Boolean)
         : [],
       actionItems: Array.isArray(summary.actionItems)
-        ? summary.actionItems.map((a: any) => String(a || '').trim()).filter(Boolean)
+        ? summary.actionItems.map((a: any) => stripMarkdown(a)).filter(Boolean)
         : [],
       chapters: normalizedChapters,
       keywords: Array.isArray(summary.keywords)
-        ? summary.keywords.map((kw: any) => String(kw || '').replace(/^#/, '').trim()).filter(Boolean)
+        ? summary.keywords.map((kw: any) => stripMarkdown(kw).replace(/^#/, '').trim()).filter(Boolean)
         : [],
-      toneAndSentiment: String(summary.toneAndSentiment || '專業、清晰').trim(),
-      targetAudience: String(summary.targetAudience || '相關領域專業人員與關注此主題之受眾').trim(),
+      toneAndSentiment: stripMarkdown(summary.toneAndSentiment || '專業、清晰') || '專業、清晰',
+      targetAudience:
+        stripMarkdown(summary.targetAudience || '相關領域專業人員與關注此主題之受眾') ||
+        '相關領域專業人員與關注此主題之受眾',
     };
 
     summary = convertSummaryToTrad(summary);
@@ -3803,7 +4377,7 @@ app.post('/api/proofread', async (req, res) => {
     // Process in safe batches of up to 70 segments so long transcripts never exceed output limits
     const BATCH_SIZE = 70;
     const correctedMap = new Map<number, { text: string; reason: string }>();
-    let modelUsed = models.general || 'gemini-4-hydrogen';
+    let modelUsed = models.general || 'gemini-helium';
 
     for (let start = 0; start < segments.length; start += BATCH_SIZE) {
       const batch = segments.slice(start, start + BATCH_SIZE).map((s: any) => ({
@@ -3829,7 +4403,7 @@ ${JSON.stringify(batch)}
       const response = await generateContentWithRetry(
         ai,
         {
-          model: models.general || 'gemini-4-hydrogen',
+          model: models.general || 'gemini-helium',
           contents: prompt,
           config: {
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -4084,7 +4658,7 @@ app.post('/api/validate-key', async (req, res) => {
         testModels.primaryTranscribe,
         testModels.transcribe,
         ...FLASH_CASCADE_MODELS,
-        'gemini-4-hydrogen',
+        'gemini-helium',
       ];
       let verified = false;
       let lastProbeErr: any = null;
@@ -4110,12 +4684,12 @@ app.post('/api/validate-key', async (req, res) => {
         throw lastProbeErr;
       }
     } else {
-      // For Agent Platform (Vertex AI Express Mode / API Key):
+      // For Gemini Platform (Express Mode / GCP Project):
       // IMPORTANT: ModelGardenService.GetPublisherModel (models.get) ALWAYS returns 401 "API keys are not supported" on aiplatform.googleapis.com.
       // Instead, verify authentication directly against API-key-enabled endpoints: countTokens first (fast & zero generation cost), then minimal generateContent.
       const agentProbeModels = [
         ...FLASH_CASCADE_MODELS,
-        'gemini-4-hydrogen',
+        'gemini-helium',
         testModels.transcribe,
         'gemini-3.5-transcribe',
       ];
@@ -4144,7 +4718,7 @@ app.post('/api/validate-key', async (req, res) => {
 
       // If countTokens wasn't supported by the endpoint/proxy, verify with a minimal generateContent ping
       if (!verified) {
-        for (const probeModel of [...FLASH_CASCADE_MODELS, 'gemini-4-hydrogen']) {
+        for (const probeModel of [...FLASH_CASCADE_MODELS, 'gemini-helium']) {
           try {
             await testAI.models.generateContent({
               model: probeModel,
@@ -4175,8 +4749,8 @@ app.post('/api/validate-key', async (req, res) => {
     let label = 'Google AI Studio (Gemini Transcribe 1 + 3.5 VAD 備援)';
     if (activePlatform === 'agent_platform') {
       label = gcpProjectId
-        ? `Agent Platform (Gemini 3.5 Transcribe Preview + VAD) [專案: ${gcpProjectId} (${gcpLocation || 'global'})]`
-        : `Agent Platform (Gemini 3.5 Transcribe Preview + VAD) [API Key 直連]`;
+        ? `Gemini Platform (Gemini Transcribe 1 + 3.5 Preview VAD 備援) [專案: ${gcpProjectId} (${gcpLocation || 'global'})]`
+        : `Gemini Platform (Gemini Transcribe 1 + 3.5 Preview VAD 備援) [API Key 直連]`;
     }
 
     const keySourceText = hasCustomKey ? '自訂金鑰' : '系統預設金鑰';
@@ -4212,7 +4786,7 @@ app.post('/api/validate-key', async (req, res) => {
         error:
           targetPlatform === 'gemini_api'
             ? 'Google AI Studio API Key 驗證未通過，請確認金鑰是否完整貼上且具有存取權限。'
-            : 'Agent Platform API Key 驗證未通過或已過期，請確認金鑰是否正確且已開通權限。',
+            : 'Gemini Platform API Key 驗證未通過或已過期，請確認金鑰是否正確且已開通權限。',
       });
     }
 
@@ -4222,7 +4796,7 @@ app.post('/api/validate-key', async (req, res) => {
         valid: true,
         platform: isAgent ? 'agent_platform' : 'gemini_api',
         detectedType: isAgent ? 'agent_platform' : 'gemini_api',
-        label: isAgent ? 'Agent Platform Key (已達速率限制)' : 'Google AI Studio Key (已達速率限制)',
+        label: isAgent ? 'Gemini Platform Key (已達速率限制)' : 'Google AI Studio Key (已達速率限制)',
         endpointUrl: isAgent ? 'https://aiplatform.googleapis.com' : 'https://generativelanguage.googleapis.com/v1beta',
         latencyMs,
         message: '金鑰格式正確且端點已連通，但目前該帳號已達 RPM 或用量限制，稍後或正式執行時可自動重試。',
@@ -4235,14 +4809,14 @@ app.post('/api/validate-key', async (req, res) => {
         return res.json({
           valid: false,
           latencyMs,
-          error: `Agent Platform 端點 404 (Not Found)：找不到目標模型或此金鑰無權存取該端點。請確認 API Key 是否為 Agent Platform / Vertex AI 金鑰，或切換至「Google AI Studio」分頁。`,
+          error: `Gemini Platform 端點 404 (Not Found)：找不到目標模型或此金鑰無權存取該端點。請確認 API Key 是否為 Gemini Platform 金鑰，或切換至「Google AI Studio」分頁。`,
         });
       }
       if (errorMsg.includes('PERMISSION_DENIED') || errorMsg.includes('API_KEY_SERVICE_BLOCKED')) {
         return res.json({
           valid: false,
           latencyMs,
-          error: `Agent Platform 存取權限受阻 (PERMISSION_DENIED)：請確認此 API Key 已啟用 Vertex AI API 權限。`,
+          error: `Gemini Platform 存取權限受阻 (PERMISSION_DENIED)：請確認此 API Key 已啟用 Gemini Platform (aiplatform.googleapis.com) 權限。`,
         });
       }
     } else {
@@ -4271,6 +4845,1007 @@ app.post('/api/validate-key', async (req, res) => {
   }
 });
 
+/**
+ * 7. Cross-Segment Speaker Reconciliation (for diarized audio > 15 min split into <= 14 min chunks)
+ * Uses Gemini 4 Hydrogen (with cascade fallback) to unify speaker IDs across adjacent chunks.
+ */
+app.post('/api/reconcile-speakers', async (req, res) => {
+  try {
+    const { chunks, languageHint } = req.body || {};
+    if (!Array.isArray(chunks) || chunks.length < 2) {
+      return res.json({ mappings: [], speakerProfiles: [], skipped: true });
+    }
+
+    const platformConfig = getPlatformConfigFromReq(req);
+    const { client: ai, platform: activePlatform } = createGenAIClient(platformConfig);
+    const models = getPlatformModels(activePlatform);
+    const isTrad = isTraditionalChineseHint(languageHint);
+
+    // Build compact digest of each chunk's speakers (representative & boundary lines)
+    const digestLines: string[] = [];
+    const seenPairs: Array<{ chunkIndex: number; rawSpeaker: string }> = [];
+
+    for (const ch of chunks) {
+      const chunkIdx = Number(ch.chunkIndex) || 0;
+      const segs = Array.isArray(ch.segments) ? ch.segments : [];
+      if (segs.length === 0) continue;
+
+      const bySpeaker = new Map<string, Array<{ start: number; text: string }>>();
+      for (const s of segs) {
+        const spk = String(s.speaker || '').trim();
+        if (!spk) continue;
+        if (!bySpeaker.has(spk)) bySpeaker.set(spk, []);
+        bySpeaker.get(spk)!.push({ start: Number(s.start) || 0, text: String(s.text || '').trim() });
+      }
+
+      digestLines.push(`=== Chunk ${chunkIdx} (${Math.round(Number(ch.startSec) || 0)}s ~ ${Math.round(Number(ch.endSec) || 0)}s) ===`);
+      for (const [rawSpk, lines] of bySpeaker.entries()) {
+        seenPairs.push({ chunkIndex: chunkIdx, rawSpeaker: rawSpk });
+        const picked: Array<{ start: number; text: string }> = [];
+        if (lines[0]) picked.push(lines[0]);
+        if (lines.length > 2) picked.push(lines[Math.floor(lines.length / 2)]);
+        if (lines.length > 1) picked.push(lines[lines.length - 1]);
+        // Also pick the longest informative utterance
+        const longest = [...lines].sort((a, b) => b.text.length - a.text.length)[0];
+        if (longest && !picked.includes(longest)) picked.push(longest);
+
+        digestLines.push(`  [${rawSpk}] (${lines.length} cues):`);
+        for (const p of picked.slice(0, 4)) {
+          digestLines.push(`    @${Math.round(p.start)}s: ${p.text.slice(0, 160)}`);
+        }
+      }
+      // Include last 2 lines and first 2 lines of chunk for boundary continuity
+      const tail = segs.slice(-2).map((s: any) => `[${s.speaker || '?'}] ${String(s.text || '').slice(0, 120)}`).join(' | ');
+      if (tail) digestLines.push(`  (Chunk ${chunkIdx} ending): ${tail}`);
+    }
+
+    if (seenPairs.length < 2) {
+      return res.json({ mappings: [], speakerProfiles: [], skipped: true });
+    }
+
+    const labelPrefix = isTrad ? '發言者' : 'Speaker';
+    const prompt = `You are a speaker diarization reconciliation specialist.
+A long recording was split into ${chunks.length} consecutive chunks before speaker diarization. Each chunk assigned independent local speaker labels (e.g. "Speaker 1", "Speaker 2" in Chunk 0 may NOT match "Speaker 1", "Speaker 2" in Chunk 1).
+
+Analyze the chunk digests, names/introductions, speaking roles (host, presenter, guest, interviewer), topic continuity, and chunk boundary transitions below, and unify every (chunkIndex, rawSpeaker) pair into consistent global speaker labels across the entire recording.
+
+RULES:
+1. Every single (chunkIndex, rawSpeaker) pair listed in the digest MUST appear in \`mappings\`.
+2. Use clean unified labels such as "${labelPrefix} 1", "${labelPrefix} 2", etc. (or if a speaker's actual name or clear role like 主持人/講者 is explicitly introduced, you may use "${labelPrefix} 1 (Name)" or keep consistent "${labelPrefix} 1").
+3. If a single monologue speaker continues across chunk boundaries, map them to the SAME unifiedSpeaker.
+4. Keep descriptions concise in Traditional Chinese.
+
+CHUNK SPEAKER DIGEST:
+${digestLines.join('\n').slice(0, 28000)}
+
+Return ONLY valid JSON matching the schema.`;
+
+    const reconcileSchema = {
+      type: Type.OBJECT,
+      properties: {
+        mappings: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              chunkIndex: { type: Type.INTEGER },
+              rawSpeaker: { type: Type.STRING },
+              unifiedSpeaker: { type: Type.STRING },
+            },
+            required: ['chunkIndex', 'rawSpeaker', 'unifiedSpeaker'],
+          },
+        },
+        speakerProfiles: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              unifiedSpeaker: { type: Type.STRING },
+              description: { type: Type.STRING },
+            },
+            required: ['unifiedSpeaker', 'description'],
+          },
+        },
+      },
+      required: ['mappings'],
+    };
+
+    let modelUsed = models.general || 'gemini-helium';
+    const resp = await generateContentWithRetry(
+      ai,
+      {
+        model: modelUsed,
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: reconcileSchema,
+        },
+      },
+      3,
+      platformConfig.apiKey,
+      (m) => {
+        modelUsed = m;
+      }
+    );
+
+    const parsed = JSON.parse(resp.text?.trim() || '{}');
+    const mappings = Array.isArray(parsed.mappings) ? parsed.mappings : [];
+    const speakerProfiles = Array.isArray(parsed.speakerProfiles) ? parsed.speakerProfiles : [];
+
+    return res.json({
+      mappings,
+      speakerProfiles,
+      modelUsed,
+    });
+  } catch (err: any) {
+    console.warn('[Reconcile-Speakers] Non-fatal fallback:', err?.message || err);
+    return res.status(200).json({
+      mappings: [],
+      speakerProfiles: [],
+      skipped: true,
+      warning: '跨段講者統整暫時略過，已保留各段原始講者標籤。',
+    });
+  }
+});
+
+// ---------------- Voices API & AI Chinese Dubbing Studio (v1beta audioAi) ----------------
+
+const FALLBACK_PREBUILT_VOICES = [
+  { id: 'Kore', displayName: 'Kore', type: 'prebuilt' as const, gender: 'female', language: 'multilingual', description: 'Firm, clear and articulate presenter voice' },
+  { id: 'Puck', displayName: 'Puck', type: 'prebuilt' as const, gender: 'male', language: 'multilingual', description: 'Upbeat, natural and engaging conversational voice' },
+  { id: 'Charon', displayName: 'Charon', type: 'prebuilt' as const, gender: 'male', language: 'multilingual', description: 'Informative, calm and authoritative narrator voice' },
+  { id: 'Fenrir', displayName: 'Fenrir', type: 'prebuilt' as const, gender: 'male', language: 'multilingual', description: 'Excitable, dynamic and expressive storytelling voice' },
+  { id: 'Zephyr', displayName: 'Zephyr', type: 'prebuilt' as const, gender: 'female', language: 'multilingual', description: 'Bright, warm and approachable studio voice' },
+  { id: 'Aoede', displayName: 'Aoede', type: 'prebuilt' as const, gender: 'female', language: 'multilingual', description: 'Breezy, smooth and refined editorial voice' },
+  { id: 'Leda', displayName: 'Leda', type: 'prebuilt' as const, gender: 'female', language: 'multilingual', description: 'Youthful, crisp and articulate voice' },
+  { id: 'Orus', displayName: 'Orus', type: 'prebuilt' as const, gender: 'male', language: 'multilingual', description: 'Firm, steady corporate briefing voice' },
+  { id: 'Callirrhoe', displayName: 'Callirrhoe', type: 'prebuilt' as const, gender: 'female', language: 'multilingual', description: 'Easy-going, relaxed podcast host voice' },
+  { id: 'Autonoe', displayName: 'Autonoe', type: 'prebuilt' as const, gender: 'female', language: 'multilingual', description: 'Bright, optimistic tutorial narrator voice' },
+  { id: 'Enceladus', displayName: 'Enceladus', type: 'prebuilt' as const, gender: 'male', language: 'multilingual', description: 'Breathy, gentle documentary voice' },
+  { id: 'Iapetus', displayName: 'Iapetus', type: 'prebuilt' as const, gender: 'male', language: 'multilingual', description: 'Clear, grounded technical explainer voice' },
+  { id: 'Umbriel', displayName: 'Umbriel', type: 'prebuilt' as const, gender: 'male', language: 'multilingual', description: 'Easy-going, balanced interview voice' },
+  { id: 'Algieba', displayName: 'Algieba', type: 'prebuilt' as const, gender: 'male', language: 'multilingual', description: 'Smooth, deep broadcast anchor voice' },
+  { id: 'Despina', displayName: 'Despina', type: 'prebuilt' as const, gender: 'female', language: 'multilingual', description: 'Smooth, warm narration voice' },
+  { id: 'Erinome', displayName: 'Erinome', type: 'prebuilt' as const, gender: 'female', language: 'multilingual', description: 'Clear, composed executive voice' },
+  { id: 'Algenib', displayName: 'Algenib', type: 'prebuilt' as const, gender: 'male', language: 'multilingual', description: 'Gravelly, distinctive character voice' },
+  { id: 'Laomedeia', displayName: 'Laomedeia', type: 'prebuilt' as const, gender: 'female', language: 'multilingual', description: 'Upbeat, energetic presenter voice' },
+  { id: 'Achernar', displayName: 'Achernar', type: 'prebuilt' as const, gender: 'female', language: 'multilingual', description: 'Soft, calm educational voice' },
+  { id: 'Schedar', displayName: 'Schedar', type: 'prebuilt' as const, gender: 'male', language: 'multilingual', description: 'Even, steady analytical voice' },
+  { id: 'Gacrux', displayName: 'Gacrux', type: 'prebuilt' as const, gender: 'female', language: 'multilingual', description: 'Mature, trustworthy keynote voice' },
+  { id: 'Sulafat', displayName: 'Sulafat', type: 'prebuilt' as const, gender: 'female', language: 'multilingual', description: 'Warm, inviting host voice' },
+];
+
+function mapLanguageCodeToBcp47(langCode?: string): string {
+  const c = String(langCode || 'zh-TW').trim().toLowerCase();
+  if (c === 'zh-tw' || c === 'zh-hk' || c === 'zh-cn' || c === 'zh') return 'cmn-CN';
+  if (c === 'en' || c === 'en-us') return 'en-US';
+  if (c === 'ja' || c === 'ja-jp') return 'ja-JP';
+  if (c === 'ko' || c === 'ko-kr') return 'ko-KR';
+  if (c === 'es') return 'es-ES';
+  if (c === 'fr') return 'fr-FR';
+  if (c === 'de') return 'de-DE';
+  if (c === 'vi') return 'vi-VN';
+  if (c === 'id') return 'id-ID';
+  return langCode || 'cmn-CN';
+}
+
+function parseRetryDelaySeconds(errMsg: string): number {
+  const m = errMsg.match(/retry(?:\s+in|\s+after)?\s*([\d.]+)\s*s/i) || errMsg.match(/"retryDelay"\s*:\s*"(\d+)s"/i);
+  if (m && Number(m[1]) > 0) {
+    return Math.min(65, Math.max(5, Math.ceil(Number(m[1]))));
+  }
+  return 21; // Safe default for 3 RPM free-tier TTS quota window
+}
+
+function wrapRawPcm24kAsWav(pcmBuf: Buffer, sampleRate = 24000, channels = 1, bitsPerSample = 16): Buffer {
+  // If buffer already starts with RIFF...WAVE header, return as-is
+  if (pcmBuf.length >= 12 && pcmBuf.toString('ascii', 0, 4) === 'RIFF' && pcmBuf.toString('ascii', 8, 12) === 'WAVE') {
+    return pcmBuf;
+  }
+  const header = Buffer.alloc(44);
+  const byteRate = (sampleRate * channels * bitsPerSample) / 8;
+  const blockAlign = (channels * bitsPerSample) / 8;
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcmBuf.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(pcmBuf.length, 40);
+  return Buffer.concat([header, pcmBuf]);
+}
+
+async function synthesizeSpeechParagraph(params: {
+  audioClient: GoogleGenAI;
+  text: string;
+  voiceId: string;
+  style?: string;
+  targetLanguage?: string;
+  modelPreference?: 'auto' | 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts';
+  isGeminiPlatform?: boolean;
+  onStatus?: (stage: string, cooldownSec?: number) => void;
+  isCancelled?: () => boolean;
+}): Promise<{ audioBase64: string; mimeType: string; durationSec: number; modelUsed: string }> {
+  const {
+    audioClient,
+    text,
+    voiceId,
+    style,
+    targetLanguage,
+    modelPreference = 'auto',
+    isGeminiPlatform = false,
+    onStatus,
+    isCancelled,
+  } = params;
+  const trimmedText = String(text || '').trim();
+  if (!trimmedText) {
+    throw new Error('配音文字不可為空。');
+  }
+
+  const isCustomVoice = voiceId.startsWith('voice_') || voiceId.startsWith('voicekey_');
+  const primaryModel =
+    modelPreference === 'gemini-3.8-flash-tts'
+      ? 'gemini-3.8-flash-tts'
+      : modelPreference === 'gemini-3.8-flash-lite-tts'
+      ? 'gemini-3.8-flash-lite-tts'
+      : isCustomVoice
+      ? 'gemini-3.8-flash-tts'
+      : 'gemini-3.8-flash-lite-tts';
+
+  const fallbackModel =
+    primaryModel === 'gemini-3.8-flash-lite-tts' ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
+  const candidateModels = [primaryModel, fallbackModel];
+  const bcp47Lang = mapLanguageCodeToBcp47(targetLanguage);
+
+  let lastErr: any = null;
+  const maxAttempts = 5;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (isCancelled?.()) {
+      throw new Error('CANCELLED');
+    }
+    const modelToUse = attempt <= 3 ? candidateModels[0] : candidateModels[1];
+    try {
+      const inputBlock: Record<string, any> = {
+        type: 'text',
+        text: trimmedText,
+      };
+      if (style && style.trim()) {
+        inputBlock.annotations = [
+          {
+            type: 'speech_metadata',
+            style: style.trim(),
+          },
+        ];
+      }
+
+      let audioData: string | undefined;
+      try {
+        const interaction: any = await withTimeout(
+          (audioClient as any).interactions.create({
+            model: modelToUse,
+            input: [inputBlock],
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: [
+                {
+                  language: bcp47Lang,
+                  voice: voiceId || 'Kore',
+                },
+              ],
+            },
+            store: false,
+          }),
+          90_000,
+          modelToUse
+        );
+
+        audioData =
+          interaction?.output_audio?.data ||
+          interaction?.outputs?.find?.((o: any) => o?.type === 'audio' && o?.data)?.data;
+      } catch (interErr: any) {
+        const interMsg = String(interErr?.message || '');
+        const interStatus = interErr?.status || interErr?.code;
+        const canFallbackToGenerateContent =
+          isGeminiPlatform &&
+          !isCustomVoice &&
+          (interStatus === 404 ||
+            interStatus === 400 ||
+            interMsg.includes('404') ||
+            interMsg.includes('text/html') ||
+            interMsg.includes('NOT_FOUND') ||
+            interMsg.includes('UNIMPLEMENTED') ||
+            interMsg.toLowerCase().includes('not found') ||
+            interMsg.toLowerCase().includes('not supported'));
+
+        if (!canFallbackToGenerateContent) {
+          throw interErr;
+        }
+
+        // Gemini Platform fallback: call publishers/google/models/{model}:generateContent on v1beta1
+        const voiceName = (voiceId || 'Kore').trim();
+        const capitalizedVoice = voiceName ? voiceName.charAt(0).toUpperCase() + voiceName.slice(1) : 'Kore';
+        const promptText = style && style.trim() ? `${style.trim()}: ${trimmedText}` : trimmedText;
+        const genRes: any = await withTimeout(
+          audioClient.models.generateContent({
+            model: modelToUse,
+            contents: promptText,
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: {
+                    voiceName: capitalizedVoice,
+                  },
+                },
+              },
+            } as any,
+          }),
+          90_000,
+          `${modelToUse}:generateContent`
+        );
+
+        const parts = genRes?.candidates?.[0]?.content?.parts || [];
+        const audioPart = parts.find((p: any) => p?.inlineData?.data);
+        if (audioPart?.inlineData?.data) {
+          const rawBuf = Buffer.from(audioPart.inlineData.data, 'base64');
+          const wavBuf = wrapRawPcm24kAsWav(rawBuf, 24000, 1, 16);
+          audioData = wavBuf.toString('base64');
+        } else {
+          throw interErr;
+        }
+      }
+
+      if (!audioData || typeof audioData !== 'string') {
+        throw new Error(`${modelToUse} 未回傳音訊資料。`);
+      }
+
+      const wavBuf = wrapRawPcm24kAsWav(Buffer.from(audioData, 'base64'), 24000, 1, 16);
+      const wavMeta = parsePcm16Wav(wavBuf);
+      const durationSec = wavMeta?.durationSec
+        ? Number(wavMeta.durationSec.toFixed(2))
+        : Number(Math.max(0.5, (wavBuf.length - 44) / (24000 * 2)).toFixed(2));
+
+      return {
+        audioBase64: wavBuf.toString('base64'),
+        mimeType: 'audio/wav',
+        durationSec,
+        modelUsed: modelToUse,
+      };
+    } catch (err: any) {
+      lastErr = err;
+      const errMsg = err?.message || String(err || '');
+      const status = err?.status || err?.code;
+      const formatted = formatApiError(err);
+
+      const isBilling =
+        Boolean(formatted.isBillingError) ||
+        status === 402 ||
+        errMsg.toLowerCase().includes('payment_required') ||
+        errMsg.toLowerCase().includes('prepayment credits') ||
+        errMsg.toLowerCase().includes('credits are depleted');
+
+      if (
+        isBilling ||
+        (formatted.isAuthError &&
+          (errMsg.includes('API_KEY_INVALID') ||
+            errMsg.includes('API key not valid') ||
+            errMsg.includes('API_KEY_SERVICE_BLOCKED')))
+      ) {
+        throw err;
+      }
+
+      const isRateLimit =
+        !isBilling &&
+        (status === 429 ||
+          errMsg.includes('429') ||
+          errMsg.includes('RESOURCE_EXHAUSTED') ||
+          errMsg.toLowerCase().includes('quota exceeded') ||
+          errMsg.toLowerCase().includes('too many requests'));
+
+      const isBusy =
+        status === 503 ||
+        status === 500 ||
+        status === 504 ||
+        errMsg.includes('503') ||
+        errMsg.includes('UNAVAILABLE') ||
+        errMsg.includes('DEADLINE_EXCEEDED');
+
+      if ((isRateLimit || isBusy) && attempt < maxAttempts) {
+        const waitSec = isRateLimit ? parseRetryDelaySeconds(errMsg) : Math.min(12, 3 * attempt);
+        for (let rem = waitSec; rem > 0; rem--) {
+          if (isCancelled?.()) throw new Error('CANCELLED');
+          onStatus?.(
+            isRateLimit
+              ? `TTS 達到速率配額視窗 (429)，智慧節流冷卻倒數 ${rem} 秒後自動續傳...`
+              : `TTS 服務暫時忙碌 (${status || '503'})，${rem} 秒後自動重試...`,
+            rem
+          );
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+        onStatus?.(`正在透過 ${modelToUse} 重新合成...`, 0);
+        continue;
+      }
+
+      // If primary model returned 404/400 unsupported, try fallback model once
+      if (attempt === 1 && (status === 404 || errMsg.toLowerCase().includes('not found'))) {
+        attempt = 3; // Jump to candidateModels[1] on next iteration
+        continue;
+      }
+
+      break;
+    }
+  }
+
+  throw lastErr || new Error('語音合成失敗，請稍後再試。');
+}
+
+function summarizeErrorForLog(err: any): string {
+  const raw = String(err?.message || err || 'Unknown error');
+  const stripped = raw
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return stripped.slice(0, 180) || 'Unknown error';
+}
+
+/**
+ * 8A. List available Gemini Voices (user's custom replicated/prompted voices + Google prebuilt catalog)
+ */
+app.get('/api/voices', async (req, res) => {
+  const platformConfig = getPlatformConfigFromReq(req);
+  const search = String(req.query.search || '').trim().toLowerCase();
+  const typeFilter = String(req.query.type || '').trim().toLowerCase();
+
+  const filterBuiltIn = () =>
+    search
+      ? FALLBACK_PREBUILT_VOICES.filter(
+          (v) =>
+            v.displayName.toLowerCase().includes(search) ||
+            v.id.toLowerCase().includes(search) ||
+            v.description.toLowerCase().includes(search)
+        )
+      : FALLBACK_PREBUILT_VOICES;
+
+  // Gemini Platform (aiplatform.googleapis.com) does not expose the /voices listing endpoint;
+  // serve the built-in curated voice catalog directly without triggering a 404 request.
+  if (platformConfig.platform === 'agent_platform') {
+    const filtered = filterBuiltIn();
+    return res.json({
+      voices: filtered,
+      source: 'catalog',
+      platform: 'agent_platform',
+      total: filtered.length,
+    });
+  }
+
+  const audioClient = getAudioV1BetaClient(platformConfig);
+
+  try {
+    if (typeof (audioClient as any)?.voices?.list !== 'function') {
+      const filtered = filterBuiltIn();
+      return res.json({
+        voices: filtered,
+        source: 'fallback',
+        total: filtered.length,
+      });
+    }
+
+    const listParams: Record<string, any> = {
+      page_size: 120,
+    };
+    if (typeFilter === 'replicated' || typeFilter === 'prebuilt' || typeFilter === 'prompted') {
+      listParams.type = [typeFilter];
+    }
+
+    const response: any = await withTimeout(
+      (audioClient as any).voices.list(listParams),
+      15_000,
+      'voices.list'
+    );
+
+    const apiVoices = Array.isArray(response?.voices) ? response.voices : [];
+    const mapped = apiVoices
+      .map((v: any) => ({
+        id: String(v.id || v.key || v.display_name || ''),
+        displayName: String(v.display_name || v.id || 'Unnamed Voice'),
+        type: (v.type === 'replicated' || v.type === 'prompted' ? v.type : 'prebuilt') as 'prebuilt' | 'replicated' | 'prompted',
+        language: v.language_code || 'multilingual',
+        gender: v.gender || undefined,
+        description: [v.persona, v.description, v.context, v.accent].filter(Boolean).join(' · ') || undefined,
+        stored: v.type === 'replicated' || v.type === 'prompted' ? Boolean(v.id) : undefined,
+        expiresAt: v.expire_time || undefined,
+      }))
+      .filter((v: any) => Boolean(v.id));
+
+    const combined = mapped.length > 0 ? mapped : FALLBACK_PREBUILT_VOICES;
+    const filtered = search
+      ? combined.filter(
+          (v: any) =>
+            v.displayName.toLowerCase().includes(search) ||
+            v.id.toLowerCase().includes(search) ||
+            String(v.description || '').toLowerCase().includes(search) ||
+            String(v.language || '').toLowerCase().includes(search)
+        )
+      : combined;
+
+    return res.json({
+      voices: filtered,
+      source: mapped.length > 0 ? 'api' : 'fallback',
+      total: filtered.length,
+    });
+  } catch (err: any) {
+    console.info('[Voices API] Using built-in voice catalog:', summarizeErrorForLog(err));
+    const filtered = filterBuiltIn();
+    return res.json({
+      voices: filtered,
+      source: 'fallback',
+      total: filtered.length,
+    });
+  }
+});
+
+/**
+ * 8B. Create a Custom Replicated Voice Asset (requires Google AI Studio Paid Tier 1+ API Key, 10-30s source audio + spoken consent audio)
+ */
+app.post('/api/voices/replicate', async (req, res) => {
+  try {
+    const {
+      displayName,
+      sourceAudioBase64,
+      sourceMimeType = 'audio/wav',
+      consentAudioBase64,
+      consentMimeType = 'audio/wav',
+      store = true,
+      languageCode = 'zh-TW',
+      description,
+    } = req.body || {};
+
+    const cleanName = String(displayName || '').trim().slice(0, 60);
+    if (!cleanName) {
+      return res.status(400).json({ error: '請輸入自訂聲音名稱。' });
+    }
+
+    const cleanBase64Str = (raw: any) => {
+      if (!raw || typeof raw !== 'string') return '';
+      const stripped = raw.includes(',') ? raw.split(',')[1] : raw;
+      return stripped.replace(/\s+/g, '');
+    };
+
+    const sourceB64 = cleanBase64Str(sourceAudioBase64);
+    const consentB64 = cleanBase64Str(consentAudioBase64);
+    if (!sourceB64 || !consentB64) {
+      return res.status(400).json({
+        error: '建立自訂複製聲音需要同時提供「人聲樣本（10～30 秒）」與「本人授權同意錄音」。',
+      });
+    }
+
+    const platformConfig = getPlatformConfigFromReq(req);
+    if (platformConfig.platform === 'agent_platform') {
+      return res.status(400).json({
+        error:
+          '自訂聲音複製（Voices API）目前僅透過 Google AI Studio（v1beta，Paid Tier 1 以上）提供；Gemini Platform 模式請直接使用內建預設聲線，或於右上角切換至 Google AI Studio 建立自訂複製聲音。',
+        code: 'VOICES_API_AI_STUDIO_ONLY',
+      });
+    }
+
+    const audioClient = getAudioV1BetaClient(platformConfig);
+    if (typeof (audioClient as any)?.voices?.create !== 'function') {
+      return res.status(501).json({ error: '目前 SDK 環境尚未支援 Voice Replication API。' });
+    }
+
+    const voicePayload: Record<string, any> = {
+      type: 'replicated',
+      replicated: {
+        source_audio: {
+          data: sourceB64,
+          mime_type: sourceMimeType || 'audio/wav',
+        },
+        consent_audio: {
+          data: consentB64,
+          mime_type: consentMimeType || 'audio/wav',
+        },
+      },
+    };
+    if (store) {
+      voicePayload.display_name = cleanName;
+      voicePayload.language_code = mapLanguageCodeToBcp47(languageCode);
+      if (description && String(description).trim()) {
+        voicePayload.description = String(description).trim().slice(0, 200);
+      }
+    }
+
+    const created: any = await withTimeout(
+      (audioClient as any).voices.create({
+        store: Boolean(store),
+        voice: voicePayload,
+      }),
+      90_000,
+      'voices.create'
+    );
+
+    const resolvedId = store ? String(created?.id || '') : String(created?.key || '');
+    if (!resolvedId) {
+      return res.status(500).json({ error: 'Google Voices API 未回傳有效的聲音識別碼。' });
+    }
+
+    return res.json({
+      voice: {
+        id: resolvedId,
+        displayName: created?.display_name || cleanName,
+        type: 'replicated',
+        language: created?.language_code || mapLanguageCodeToBcp47(languageCode),
+        description: created?.description || description || (store ? '雲端保存自訂複製聲線' : '隱私無狀態複製聲線（7 天有效）'),
+        stored: Boolean(store),
+        voiceKey: !store ? resolvedId : undefined,
+        createdAt: new Date().toISOString(),
+        expiresAt: created?.expire_time || undefined,
+      },
+    });
+  } catch (err: any) {
+    console.error('[Voices API] Replicate error:', summarizeErrorForLog(err));
+    const errMsg = err?.message || String(err || '');
+    const status = err?.status || err?.code;
+
+    if (
+      status === 403 ||
+      errMsg.includes('PERMISSION_DENIED') ||
+      errMsg.toLowerCase().includes('paid') ||
+      errMsg.toLowerCase().includes('billing') ||
+      errMsg.toLowerCase().includes('tier')
+    ) {
+      return res.status(403).json({
+        error:
+          '自訂聲音複製（Voice Replication）需要 Google AI Studio Paid Tier 1 以上付費金鑰。免費層金鑰無法建立複製聲線，請改用內建預設聲線或於右上角切換付費金鑰。',
+        code: 'PAID_TIER_REQUIRED',
+      });
+    }
+    if (errMsg.toLowerCase().includes('consent') || errMsg.toLowerCase().includes('speaker')) {
+      return res.status(400).json({
+        error:
+          `授權同意驗證未通過：請確認兩段錄音皆為「同一位成年講者」在安靜環境下錄製，且同意錄音清楚朗讀完整授權聲明。(${summarizeErrorForLog(err).slice(0, 140)})`,
+        code: 'CONSENT_VERIFICATION_FAILED',
+      });
+    }
+
+    const formatted = formatApiError(err);
+    return res.status(formatted.status || 500).json({
+      error: `建立自訂聲音失敗：${formatted.message}`,
+      code: formatted.code,
+    });
+  }
+});
+
+/**
+ * 8C. Delete a Stored Custom Voice Asset (voice_...)
+ */
+app.delete('/api/voices/:voiceId', async (req, res) => {
+  try {
+    const voiceId = String(req.params.voiceId || '').trim();
+    if (!voiceId || !voiceId.startsWith('voice_')) {
+      return res.status(400).json({ error: '僅支援刪除雲端保存的自訂聲音（voice_ 開頭）。' });
+    }
+    const platformConfig = getPlatformConfigFromReq(req);
+    const audioClient = getAudioV1BetaClient(platformConfig);
+
+    await withTimeout((audioClient as any).voices.delete(voiceId), 15_000, 'voices.delete');
+    return res.json({ deleted: true, id: voiceId });
+  } catch (err: any) {
+    const formatted = formatApiError(err);
+    console.warn('[Voices API] Delete failed:', formatted.status, summarizeErrorForLog(err));
+    return res.status(formatted.status || 500).json({
+      error: `刪除自訂聲音失敗：${formatted.message}`,
+      code: formatted.code,
+    });
+  }
+});
+
+/**
+ * 9A. Synthesize a Single Dubbing Paragraph or Voice Audition Clip (returns 24kHz mono WAV base64)
+ */
+app.post('/api/dubbing-segment', async (req, res) => {
+  try {
+    const {
+      text,
+      voiceId = 'Kore',
+      style,
+      targetLanguage = 'zh-TW',
+      modelPreference = 'auto',
+    } = req.body || {};
+
+    if (!text || typeof text !== 'string' || !text.trim()) {
+      return res.status(400).json({ error: '請提供要配音的文字內容。' });
+    }
+
+    const platformConfig = getPlatformConfigFromReq(req);
+    const audioClient = getAudioV1BetaClient(platformConfig);
+    const isGeminiPlatform = platformConfig.platform === 'agent_platform';
+
+    const result = await synthesizeSpeechParagraph({
+      audioClient,
+      text: text.trim().slice(0, 1800),
+      voiceId: String(voiceId || 'Kore').trim(),
+      style: typeof style === 'string' ? style : undefined,
+      targetLanguage,
+      modelPreference,
+      isGeminiPlatform,
+    });
+
+    return res.json(result);
+  } catch (err: any) {
+    const formatted = formatApiError(err);
+    if (formatted.status >= 500) {
+      console.error('[Dubbing Segment] Error:', summarizeErrorForLog(err));
+    } else {
+      console.warn(
+        '[Dubbing Segment] Upstream error:',
+        formatted.status,
+        formatted.code || '',
+        summarizeErrorForLog(err)
+      );
+    }
+    return res.status(formatted.status || 500).json({
+      error: `單段語音合成失敗：${formatted.message}`,
+      code: formatted.code,
+      isAuthError: formatted.isAuthError,
+      isBillingError: Boolean(formatted.isBillingError),
+    });
+  }
+});
+
+// ---------------- Async Paced Batch Dubbing Job Queue ----------------
+interface DubbingCompletedItem {
+  id: string;
+  audioBase64: string;
+  durationSec: number;
+  modelUsed: string;
+  error?: string;
+}
+
+interface AsyncDubbingJob {
+  id: string;
+  status: 'processing' | 'completed' | 'failed' | 'cancelled';
+  stage: string;
+  totalParagraphs: number;
+  completedCount: number;
+  failedCount: number;
+  currentParagraphId?: string;
+  currentModel?: string;
+  cooldownSec: number;
+  cancelled: boolean;
+  outputs: DubbingCompletedItem[];
+  createdAt: number;
+  updatedAt: number;
+  error?: string;
+}
+
+const dubbingJobs = new Map<string, AsyncDubbingJob>();
+
+function cleanupExpiredDubbingJobs() {
+  const now = Date.now();
+  const ttlMs = 30 * 60 * 1000;
+  for (const [id, job] of dubbingJobs.entries()) {
+    if (now - job.updatedAt > ttlMs) {
+      dubbingJobs.delete(id);
+    }
+  }
+}
+
+/**
+ * 9B. Submit Async Paced Batch Dubbing Job (processes natural paragraphs sequentially with 429 cooldown protection)
+ */
+app.post('/api/dubbing-job', (req, res) => {
+  try {
+    cleanupExpiredDubbingJobs();
+    const {
+      paragraphs,
+      targetLanguage = 'zh-TW',
+      modelPreference = 'auto',
+    } = req.body || {};
+
+    if (!Array.isArray(paragraphs) || paragraphs.length === 0) {
+      return res.status(400).json({ error: '缺少待配音的語段清單。' });
+    }
+    if (paragraphs.length > 300) {
+      return res.status(400).json({ error: '單次配音任務最多支援 300 個自然語段。' });
+    }
+
+    const platformConfig = getPlatformConfigFromReq(req);
+    const audioClient = getAudioV1BetaClient(platformConfig);
+    const jobId = `dub_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+    const now = Date.now();
+
+    const job: AsyncDubbingJob = {
+      id: jobId,
+      status: 'processing',
+      stage: `已建立配音排程（共 ${paragraphs.length} 個自然語段），開始合成第 1 段...`,
+      totalParagraphs: paragraphs.length,
+      completedCount: 0,
+      failedCount: 0,
+      cooldownSec: 0,
+      cancelled: false,
+      outputs: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    dubbingJobs.set(jobId, job);
+
+    void (async () => {
+      try {
+        for (let i = 0; i < paragraphs.length; i++) {
+          if (job.cancelled) {
+            job.status = 'cancelled';
+            job.stage = '已由使用者中止配音排程';
+            job.updatedAt = Date.now();
+            return;
+          }
+
+          const para = paragraphs[i];
+          const paraId = String(para.id || `p_${i + 1}`);
+          const paraText = String(para.text || '').trim();
+          const paraVoice = String(para.voiceId || 'Kore').trim();
+          const paraStyle = typeof para.style === 'string' ? para.style : undefined;
+
+          job.currentParagraphId = paraId;
+          job.cooldownSec = 0;
+          job.stage = `正在合成第 ${i + 1} / ${paragraphs.length} 段（聲線：${paraVoice.startsWith('voice') ? '自訂複製聲線' : paraVoice}）...`;
+          job.updatedAt = Date.now();
+
+          if (!paraText) {
+            job.completedCount++;
+            continue;
+          }
+
+          try {
+            const synthesized = await synthesizeSpeechParagraph({
+              audioClient,
+              text: paraText,
+              voiceId: paraVoice,
+              style: paraStyle,
+              targetLanguage,
+              modelPreference,
+              isGeminiPlatform: platformConfig.platform === 'agent_platform',
+              isCancelled: () => job.cancelled,
+              onStatus: (stageMsg, cooldown) => {
+                job.stage = `第 ${i + 1}/${paragraphs.length} 段：${stageMsg}`;
+                if (typeof cooldown === 'number') job.cooldownSec = cooldown;
+                job.updatedAt = Date.now();
+              },
+            });
+
+            job.currentModel = synthesized.modelUsed;
+            job.outputs.push({
+              id: paraId,
+              audioBase64: synthesized.audioBase64,
+              durationSec: synthesized.durationSec,
+              modelUsed: synthesized.modelUsed,
+            });
+            job.completedCount++;
+            job.cooldownSec = 0;
+            job.updatedAt = Date.now();
+          } catch (segErr: any) {
+            if (segErr?.message === 'CANCELLED' || job.cancelled) {
+              job.status = 'cancelled';
+              job.stage = '已由使用者中止配音排程';
+              job.updatedAt = Date.now();
+              return;
+            }
+            const formatted = formatApiError(segErr);
+            if (formatted.isAuthError || formatted.isBillingError) {
+              job.status = 'failed';
+              job.error = formatted.message;
+              job.stage = formatted.isBillingError
+                ? 'API 預付額度已用盡 (402)，已停止配音排程'
+                : 'API 金鑰驗證失敗，已停止配音排程';
+              job.updatedAt = Date.now();
+              return;
+            }
+            job.failedCount++;
+            job.outputs.push({
+              id: paraId,
+              audioBase64: '',
+              durationSec: 0,
+              modelUsed: '',
+              error: formatted.message,
+            });
+            job.updatedAt = Date.now();
+          }
+
+          // Gentle pacing delay between paragraphs to stay friendly with RPM windows
+          if (i < paragraphs.length - 1 && !job.cancelled) {
+            await new Promise((r) => setTimeout(r, 1100));
+          }
+        }
+
+        job.status = 'completed';
+        job.cooldownSec = 0;
+        job.stage =
+          job.failedCount > 0
+            ? `配音排程完成（成功 ${job.completedCount} 段，失敗 ${job.failedCount} 段，可針對失敗段落單獨重配）`
+            : `全部 ${job.completedCount} 個自然語段配音完成`;
+        job.updatedAt = Date.now();
+      } catch (bgErr: any) {
+        const formatted = formatApiError(bgErr);
+        job.status = 'failed';
+        job.error = formatted.message;
+        job.stage = '配音排程發生錯誤';
+        job.updatedAt = Date.now();
+      }
+    })();
+
+    return res.status(202).json({
+      jobId,
+      status: job.status,
+      stage: job.stage,
+      totalParagraphs: job.totalParagraphs,
+    });
+  } catch (err: any) {
+    const formatted = formatApiError(err);
+    return res.status(formatted.status || 500).json({ error: formatted.message });
+  }
+});
+
+/**
+ * 9C. Poll Async Dubbing Job with incremental cursor (?since=N) so audio payloads are transferred once
+ */
+app.get('/api/dubbing-job/:jobId', (req, res) => {
+  cleanupExpiredDubbingJobs();
+  const job = dubbingJobs.get(req.params.jobId);
+  if (!job) {
+    return res.status(404).json({ error: '找不到此配音任務或任務已過期。', code: 'JOB_NOT_FOUND' });
+  }
+
+  const since = Math.max(0, Number(req.query.since) || 0);
+  const newOutputs = job.outputs.slice(since);
+  const nextCursor = job.outputs.length;
+
+  const payload = {
+    jobId: job.id,
+    status: job.status,
+    stage: job.stage,
+    totalParagraphs: job.totalParagraphs,
+    completedCount: job.completedCount,
+    failedCount: job.failedCount,
+    currentParagraphId: job.currentParagraphId,
+    currentModel: job.currentModel,
+    cooldownSec: job.cooldownSec,
+    newOutputs,
+    nextCursor,
+    error: job.error,
+  };
+
+  if (job.status !== 'processing' && nextCursor === job.outputs.length && newOutputs.length === 0) {
+    // Allow one extra poll drain before cleaning up; or clean up once fully drained
+    dubbingJobs.delete(job.id);
+  }
+
+  return res.json(payload);
+});
+
+/**
+ * 9D. Cancel Running Async Dubbing Job
+ */
+app.post('/api/dubbing-job/:jobId/cancel', (req, res) => {
+  const job = dubbingJobs.get(req.params.jobId);
+  if (!job) {
+    return res.status(404).json({ error: '找不到此配音任務。' });
+  }
+  job.cancelled = true;
+  job.status = 'cancelled';
+  job.stage = '正在中止配音排程...';
+  job.updatedAt = Date.now();
+  return res.json({ cancelled: true, jobId: job.id });
+});
+
 // 404 handler for API routes to prevent falling through to Vite HTML
 app.all('/api/*', (req, res) => {
   res.status(404).json({ error: `找不到此 API 端點: ${req.method} ${req.url}` });
@@ -4286,6 +5861,24 @@ app.use('/api', (err: any, req: express.Request, res: express.Response, next: ex
     isAuthError: formatted.isAuthError,
   });
 });
+
+// Serve single-threaded @ffmpeg/core ESM assets locally for browser-side lossless MP4 muxing (zero Cloud Run CPU/RAM cost)
+const ffmpegCoreDir = path.join(process.cwd(), 'node_modules', '@ffmpeg', 'core', 'dist', 'esm');
+if (fs.existsSync(ffmpegCoreDir)) {
+  app.use(
+    '/ffmpeg-core',
+    express.static(ffmpegCoreDir, {
+      maxAge: '7d',
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('.wasm')) {
+          res.setHeader('Content-Type', 'application/wasm');
+        } else if (filePath.endsWith('.js')) {
+          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        }
+      },
+    })
+  );
+}
 
 // ---------------- Vite Middleware / Static Serving ----------------
 

@@ -1,0 +1,1580 @@
+# 🎙️ NETSCOUT Threat Intelligence Report. Discussing the newest attack patterns and defense strategies.
+
+> **原始檔案**: NETSCOUT Threat Intelligence Report. Discussing the newest attack patterns and defense strategies..mp4 | **時長**: 20:39 | **建立時間**: 2026/12/18 下午2:23:01
+
+---
+
+## 📋 AI 內容執行摘要
+
+本簡報由 Netscout 的 Alexander Plossdorf 主講，深入解析 2026 年上半年全球 DDoS 威脅情報報告。內容指出 DDoS 攻擊總量與規模持續增長，且高破壞力攻擊、直接路徑攻擊（Direct Path Attacks）以及小於一分鐘的短暫攻擊顯著增加。講者最後建議企業與服務供應商應採用混合式防護策略，結合雲端清洗中心與端點設備，以全面提升網路防禦韌性。
+
+### 💡 核心重點要項
+
+1. 全球 DDoS 攻擊數量在 2026 年上半年持續攀升，其中歐洲、中東與非洲（EMEA）地區佔了約 45% 的最大宗流量。
+2. 高破壞力攻擊（流量超過 1 Tbps 或每秒 10 億封包）的成長幅度驚人，較上一季暴增五倍以上。
+3. 攻擊持續朝向「直接路徑攻擊（Direct Path Attacks）」與 Layer 4 狀態攻擊發展，藉此繞過傳統防護並填滿防火牆或負載平衡器的狀態表。
+4. 小於一分鐘的極短暫攻擊頻率倍增，旨在利用傳統基於 Netflow 統計數據的 1 分鐘偵測週期差來達成癱瘓效果。
+5. 網僵屍網路（Botnets）與住宅代理網路（Residential Proxy Networks）的規模日益龐大，且節點設備效能更強、具備多達數百萬臺設備的動員能力。
+6. 針對 DNS 伺服器的攻擊（包含反射攻擊與查詢洪水攻擊）持續增加，凸顯強化 DNS 專屬防護機制的重要性。
+
+### 🎯 待辦事項與行動建議
+
+- [ ] 企業與組織應評估並導入混合式 DDoS 防護架構，結合雲端／服務供應商防禦大型流量攻擊與地端硬體攔截短時間、小流量或 Layer 7 攻擊。
+- [ ] 加強對企業內部 DNS 伺服器的專屬安全防護機制，防範查詢洪水（Query Floods）與反射放大攻擊。
+- [ ] 資安團隊應定期檢測內部網絡是否有設備遭到植入、成為僵屍網路或住宅代理網路的一部分並加以清除。
+- [ ] 服務供應商與企業客戶應加強防禦設備之間的協同互動，當偵測到局部異常時能迅速透過 BGP 路由引導流量至清洗中心。
+
+### ⏱️ 主題章節時間軸
+
+- **[00:00:00] 簡報開場與 Netscout 威脅情報背景介紹**: 講者 Alexander Plossdorf 自我介紹，說明 Netscout Arbor 作為 DDoS 保護市場領導者，透過覆蓋全球三分之二路由流量的優勢提供可靠的威脅情報數據。
+- **[00:02:01] 2026 上半年全球 DDoS 攻擊數據與地理分佈**: 分析 2026 年 1 月至 6 月全球 900 萬次攻擊的分佈狀況，指出 EMEA 地區佔比最高，並說明攻擊總量與規模持續呈上升趨勢。
+- **[00:03:42] 高破壞力攻擊與強大 Botnet 趨勢**: 探討流量超過 1 Tbps 的高破壞力攻擊激增五倍以上的現象，並分析高效能設備與高容量 botnets 如何構成嚴峻威脅。
+- **[00:05:57] 攻擊手法轉變：直接路徑攻擊與 DNS 威脅**: 說明直接路徑攻擊、地毯式轟炸（Carpet Bombing）以及針對 DNS 伺服器之查詢洪水與反射攻擊的最新變化。
+- **[00:08:50] DDoS 黑色產業與一分鐘超短攻擊手法**: 剖析暗網中的 DDoS 服務販售模式，並解釋為何攻擊者刻意將攻擊時間控制在 1 分鐘以內以規避傳統 Netflow 偵測機制。
+- **[00:12:16] 僵屍網路與住宅代理網路的威脅解析**: 區分傳統 malware 僵屍網路與住宅代理網路的差異，探討現今連網裝置（如智慧電視與 Android 盒子）潛藏後門與成為攻擊節點的風險。
+- **[00:15:47] 防禦建議：企業混合式架構與供應商協同防禦**: 總結針對服務供應商與企業的防禦建議，強調結合雲端與地端設備的混合式架構，以及透過即時通訊機制啟動 BGP 路由與清洗中心的重要性。
+
+### 🏷️ 關鍵主題標籤
+
+`#Netscout` `#NPM` `#DNS` `#performance` `#MCP` `#DDoS` `#threat report` `#error code 錯誤碼`
+
+---
+
+## 📝 完整語音逐字稿 (含時間戳)
+
+`[00:00]` **Speaker 1**: Good morning, ladies and gentlemen.
+
+`[00:02]` **Speaker 1**: My My name is Alexander Plossdorf from Netscout and
+
+`[00:07]` **Speaker 1**: I'm presenting our newest DDoS threat intelligence
+
+`[00:12]` **Speaker 1**: report.
+
+`[00:14]` **Speaker 1**: When you have any questions, you can ask them via the
+
+`[00:17]` **Speaker 1**: chat functionality and if I see them,
+
+`[00:21]` **Speaker 1**: I try to go over your questions.
+
+`[00:26]` **Speaker 1**: You can also download our report from our website at
+
+`[00:30]` **Speaker 1**: www.netscout.com.
+
+`[00:34]` **Speaker 1**: And we as Netscout Arbor are market leader
+
+`[00:39]` **Speaker 1**: on DDoS protection for providers.
+
+`[00:43]` **Speaker 1**: This helps us to be able to read about two-thirds of
+
+`[00:47]` **Speaker 1**: the routed internet traffic and all the attacks which
+
+`[00:51]` **Speaker 1**: are going on on this place.
+
+`[00:53]` **Speaker 1**: So therefore, we claim we have the most reliable
+
+`[00:57]` **Speaker 1**: numbers about which kinds of attacks occurred in the
+
+`[01:01]` **Speaker 1**: last half year, how many attacks and what is changing
+
+`[01:07]` **Speaker 1**: in the DDoS environment.
+
+`[01:11]` **Speaker 1**: So what we generally see is that there are not really
+
+`[01:17]` **Speaker 1**: newer DDoS attacks,
+
+`[01:20]` **Speaker 1**: but the the number of DDoS attacks is growing and the
+
+`[01:24]` **Speaker 1**: scale of DDoS attacks is growing.
+
+`[01:27]` **Speaker 1**: What we also see is, I will go into more details later
+
+`[01:32]` **Speaker 1**: on. What we also see is more direct path attacks.
+
+`[01:38]` **Speaker 1**: So where the attacker direct attacks a target in
+
+`[01:42]` **Speaker 1**: comparison to attacks where we had multiple
+
+`[01:47]` **Speaker 1**: targets like carpet bombing.
+
+`[01:50]` **Speaker 1**: We see a change in DDoS for higher and we see a
+
+`[01:56]` **Speaker 1**: general changes in what's going on.
+
+`[02:01]` **Speaker 1**: So this report is about the state of DDoS attacks in
+
+`[02:06]` **Speaker 1**: the first half of 2026 from January to
+
+`[02:11]` **Speaker 1**: June.
+
+`[02:14]` **Speaker 1**: Globally in this time,
+
+`[02:17]` **Speaker 1**: we counted about 9 million attacks and
+
+`[02:23]` **Speaker 1**: 45% of those attacks there in EMEA,
+
+`[02:27]` **Speaker 1**: Europe, Middle East and Africa.
+
+`[02:29]` **Speaker 1**: So the biggest share about 4.1 million.
+
+`[02:34]` **Speaker 1**: North America had about 1.5 million roughly.
+
+`[02:39]` **Speaker 1**: South America around 1.1 million and Asia Pacific had
+
+`[02:44]` **Speaker 1**: almost 2 million attacks.
+
+`[02:47]` **Speaker 1**: So still the biggest share of attacks is in Europe.
+
+`[02:56]` **Speaker 1**: So what I mentioned earlier, we do not really see new
+
+`[03:00]` **Speaker 1**: attacks.
+
+`[03:02]` **Speaker 1**: We see an an increase in attacks.
+
+`[03:05]` **Speaker 1**: So when you look at the last one and a half years,
+
+`[03:09]` **Speaker 1**: so in compared to that in this year,
+
+`[03:12]` **Speaker 1**: especially in the first three months,
+
+`[03:15]` **Speaker 1**: we had a raise about roughly 20%.
+
+`[03:19]` **Speaker 1**: So you see it's always a little bit oscillating
+
+`[03:25]` **Speaker 1**: daily, but in general the trend is that the attacks
+
+`[03:29]` **Speaker 1**: increased very strong in the first three months and
+
+`[03:33]` **Speaker 1**: they are keeping this number of attacks.
+
+`[03:37]` **Speaker 1**: So
+
+`[03:42]` **Speaker 1**: And what is more concerning,
+
+`[03:45]` **Speaker 1**: at least in my view, is the we have a rise in attacks
+
+`[03:51]` **Speaker 1**: with higher damage potential.
+
+`[03:53]` **Speaker 1**: So I mentioned earlier, overall at all we had about 9
+
+`[03:58]` **Speaker 1**: million attacks and the attacks with high damage point
+
+`[04:03]` **Speaker 1**: potential is around 1,000.
+
+`[04:06]` **Speaker 1**: So that's not very much not very much in the total
+
+`[04:10]` **Speaker 1**: percentage.
+
+`[04:11]` **Speaker 1**: But when you look at the growth over those high
+
+`[04:15]` **Speaker 1**: potential attacks, this is a growth about five times
+
+`[04:19]` **Speaker 1**: to the last monitored quarter,
+
+`[04:22]` **Speaker 1**: like more than 500% growth.
+
+`[04:25]` **Speaker 1**: What does it mean?
+
+`[04:26]` **Speaker 1**: Those high damage potential attacks are attacks where
+
+`[04:30]` **Speaker 1**: the volume either is above 1 terabit per second
+
+`[04:36]` **Speaker 1**: or 1 gigabit 1 giga packet per second.
+
+`[04:40]` **Speaker 1**: So one above 1 billion packets per second.
+
+`[04:45]` **Speaker 1**: So those attacks are in the total scale are relatively
+
+`[04:49]` **Speaker 1**: low, but when they occur, they can create a very high
+
+`[04:55]` **Speaker 1**: damage.
+
+`[04:56]` **Speaker 1**: Um So when you look down who is doing those attacks,
+
+`[05:01]` **Speaker 1**: that's a very small set of high capacity botnets.
+
+`[05:05]` **Speaker 1**: And interestingly enough, those botnets are very often
+
+`[05:09]` **Speaker 1**: brought down with coordinated efforts and then a
+
+`[05:13]` **Speaker 1**: couple of weeks later they came back under another
+
+`[05:16]` **Speaker 1**: name and they start again.
+
+`[05:20]` **Speaker 1**: Another reason why those attacks are increasing is
+
+`[05:24]` **Speaker 1**: when you look at the per node capacity of the devices
+
+`[05:28]` **Speaker 1**: included in those botnets,
+
+`[05:31]` **Speaker 1**: they have higher performance.
+
+`[05:32]` **Speaker 1**: Look at your smart TV.
+
+`[05:34]` **Speaker 1**: What is your network connectivity from your smart TV,
+
+`[05:37]` **Speaker 1**: from your edge router?
+
+`[05:39]` **Speaker 1**: So all those devices are faster now,
+
+`[05:42]` **Speaker 1**: have more processing capacity.
+
+`[05:44]` **Speaker 1**: So with a botnet with a given sum of
+
+`[05:50]` **Speaker 1**: devices included in it, I can generate more traffic.
+
+`[05:57]` **Speaker 1**: From the attack methodology,
+
+`[06:02]` **Speaker 1**: again, all the attacks are rising,
+
+`[06:05]` **Speaker 1**: but direct path attacks where somebody is direct
+
+`[06:08]` **Speaker 1**: attacking a target in comparison to reflection
+
+`[06:13]` **Speaker 1**: amplification attacks are rising faster.
+
+`[06:17]` **Speaker 1**: Okay.
+
+`[06:19]` **Speaker 1**: Also what we see is about 95% or 95.5%
+
+`[06:25]` **Speaker 1**: of those attacks are attacking a single target
+
+`[06:30]` **Speaker 1**: of a given organization or enterprise.
+
+`[06:34]` **Speaker 1**: But we still see an increase in carpet bombing attack.
+
+`[06:39]` **Speaker 1**: Now they are risen to 4 and a half percent of the
+
+`[06:42]` **Speaker 1**: attacks.
+
+`[06:43]` **Speaker 1**: Carpet bombing means somebody is not attacking just
+
+`[06:47]` **Speaker 1**: one target, maybe a web server or DNS server,
+
+`[06:51]` **Speaker 1**: but they are attacking the whole network,
+
+`[06:53]` **Speaker 1**: which is needs different methods to detect and to
+
+`[06:57]` **Speaker 1**: mitigate.
+
+`[07:02]` **Speaker 1**: When we look at the protocols,
+
+`[07:05]` **Speaker 1**: still the biggest part which is used is UDP traffic
+
+`[07:10]` **Speaker 1**: followed by TCP traffic.
+
+`[07:14]` **Speaker 1**: All those methods shared the rise in the number of
+
+`[07:17]` **Speaker 1**: attacks and we still have a growing number of attacks
+
+`[07:22]` **Speaker 1**: which are related to DNS either using DNS server for
+
+`[07:27]` **Speaker 1**: amplification or reflection attacks or directly
+
+`[07:31]` **Speaker 1**: attacking DNS servers, for example,
+
+`[07:34]` **Speaker 1**: with query floods.
+
+`[07:35]` **Speaker 1**: So when you are using your own DNS server,
+
+`[07:41]` **Speaker 1**: it is strongly recommended to have specific protection
+
+`[07:45]` **Speaker 1**: mechanism for your DNS service.
+
+`[07:53]` **Speaker 1**: When you look at how providers can mitigate attacks,
+
+`[07:59]` **Speaker 1**: so they have different options.
+
+`[08:01]` **Speaker 1**: They can try to mitigate their attacks on their
+
+`[08:06]` **Speaker 1**: switches or edge routers via flowspec,
+
+`[08:09]` **Speaker 1**: which is a protocol to configure those routers to
+
+`[08:13]` **Speaker 1**: handle certain protocols.
+
+`[08:16]` **Speaker 1**: They can black hole those attacks,
+
+`[08:19]` **Speaker 1**: which means they just block the target IP,
+
+`[08:23]` **Speaker 1**: which doesn't have the victim,
+
+`[08:25]` **Speaker 1**: but it helps the provider to keep his infrastructure
+
+`[08:28]` **Speaker 1**: clean.
+
+`[08:29]` **Speaker 1**: And the best result still the providers get when they
+
+`[08:33]` **Speaker 1**: use our dedicated TMS appliances where the attack
+
+`[08:38]` **Speaker 1**: traffic is specifically routed through those
+
+`[08:41]` **Speaker 1**: appliances and then they work as a scrubbing center
+
+`[08:45]` **Speaker 1**: and clean all those attacks.
+
+`[08:50]` **Speaker 1**: Now, there are some changes in the DDoS for higher
+
+`[08:54]` **Speaker 1**: market. So we're looking at the darknet where all
+
+`[08:59]` **Speaker 1**: those attacker groups sell their attacks and what we
+
+`[09:04]` **Speaker 1**: monitored first is that it seems to be some
+
+`[09:10]` **Speaker 1**: distribution network.
+
+`[09:12]` **Speaker 1**: So there are very few, I can say vendors like attacker
+
+`[09:17]` **Speaker 1**: groups and then they have a distribution net of shared
+
+`[09:21]` **Speaker 1**: storefronts.
+
+`[09:22]` **Speaker 1**: So they have different websites where you can purchase
+
+`[09:25]` **Speaker 1**: those attacks, but they very often come back to the
+
+`[09:29]` **Speaker 1**: same attackers.
+
+`[09:35]` **Speaker 1**: What is also interesting is that when you look
+
+`[09:41]` **Speaker 1**: at the attacks from the last three years,
+
+`[09:44]` **Speaker 1**: so we we took 2023 as a references 100%
+
+`[09:50]` **Speaker 1**: and then looked about the time slots so which attack
+
+`[09:55]` **Speaker 1**: durations grew the fastest.
+
+`[09:59]` **Speaker 1**: And we see over this time that the amount of attacks
+
+`[10:04]` **Speaker 1**: under one minute almost has doubled and attacks
+
+`[10:09]` **Speaker 1**: under two minutes has grown about 40%.
+
+`[10:14]` **Speaker 1**: Why?
+
+`[10:15]` **Speaker 1**: Because when you look at how provider protection
+
+`[10:18]` **Speaker 1**: mechanisms work, they are usually based on netflow
+
+`[10:22]` **Speaker 1**: data, statistical data from the routers on the edge.
+
+`[10:27]` **Speaker 1**: And usually those data are generated every minute and
+
+`[10:32]` **Speaker 1**: then it takes some time to to distribute the attack
+
+`[10:36]` **Speaker 1**: mechanism.
+
+`[10:37]` **Speaker 1**: So when you stay under this minute,
+
+`[10:41]` **Speaker 1**: basically there is no protection against this attack.
+
+`[10:45]` **Speaker 1**: So the attack can work and then after one or two
+
+`[10:49]` **Speaker 1**: minutes all the mitigation mechanisms on the provider
+
+`[10:52]` **Speaker 1**: side are in place and then they cannot then they can
+
+`[10:55]` **Speaker 1**: mitigate it.
+
+`[10:56]` **Speaker 1**: So very often attackers try to stay under this number.
+
+`[11:06]` **Speaker 1**: We also see a change in which kinds of
+
+`[11:12]` **Speaker 1**: attacks are offered.
+
+`[11:14]` **Speaker 1**: So pure volumetric attacks have a big impact,
+
+`[11:18]` **Speaker 1**: but they are not the biggest number of attacks.
+
+`[11:22]` **Speaker 1**: Normally it is relatively easy to protect against pure
+
+`[11:27]` **Speaker 1**: volumetric attacks.
+
+`[11:30]` **Speaker 1**: And again, we can assume that most of the organization
+
+`[11:34]` **Speaker 1**: have some kind of provider based or cloud based DDoS
+
+`[11:38]` **Speaker 1**: protection in place already and attackers try now to
+
+`[11:44]` **Speaker 1**: to circumvent those protection mechanisms.
+
+`[11:47]` **Speaker 1**: So what they are doing is they are shifting from
+
+`[11:50]` **Speaker 1**: volumetric attacks in the direction of layer 4
+
+`[11:55]` **Speaker 1**: attacks, TCP state attacks,
+
+`[11:58]` **Speaker 1**: out of sequence and so on,
+
+`[12:00]` **Speaker 1**: which maybe do not need so much volume but can still
+
+`[12:04]` **Speaker 1**: fill the state tables of firewalls,
+
+`[12:07]` **Speaker 1**: load balancers, web servers and can bring down those
+
+`[12:11]` **Speaker 1**: devices.
+
+`[12:16]` **Speaker 1**: Yeah, there's a new wording when we look at those big
+
+`[12:21]` **Speaker 1**: attack networks, we now make a distinction between
+
+`[12:26]` **Speaker 1**: botnets and residential proxy networks.
+
+`[12:32]` **Speaker 1**: So the impact what a botnet does when there is a
+
+`[12:36]` **Speaker 1**: attack based on botnets or when there is an attack
+
+`[12:39]` **Speaker 1**: based on residential proxy networks is basically the
+
+`[12:45]` **Speaker 1**: same. The difference is how they are created.
+
+`[12:48]` **Speaker 1**: Traditionally botnets are based on malware.
+
+`[12:52]` **Speaker 1**: So somebody downloaded a file,
+
+`[12:55]` **Speaker 1**: downloaded a certain wrong software and then
+
+`[13:01]` **Speaker 1**: suddenly the device, the mobile phone,
+
+`[13:03]` **Speaker 1**: the computer, whatever was part of this botnet.
+
+`[13:08]` **Speaker 1**: With residential proxy networks,
+
+`[13:10]` **Speaker 1**: it's a little bit different because usually either the
+
+`[13:15]` **Speaker 1**: end users, the participants
+
+`[13:21]` **Speaker 1**: go there on their own.
+
+`[13:23]` **Speaker 1**: So I can download apps with the App Store and I can
+
+`[13:27]` **Speaker 1**: say I want to be part of a residential proxy network.
+
+`[13:33]` **Speaker 1**: Part of those are even legal because they can be used
+
+`[13:36]` **Speaker 1**: from companies to stress your network and just figure
+
+`[13:39]` **Speaker 1**: out how good are your protection mechanisms.
+
+`[13:43]` **Speaker 1**: But also they can be illegal because somebody can
+
+`[13:46]` **Speaker 1**: basically rent your mobile device and make it part of
+
+`[13:50]` **Speaker 1**: an attacking network.
+
+`[13:52]` **Speaker 1**: What also happens is that providers from from certain
+
+`[13:57]` **Speaker 1**: devices can start renting it out because a couple of
+
+`[14:02]` **Speaker 1**: weeks ago I saw something where from the get-go a
+
+`[14:07]` **Speaker 1**: Chinese vendor sold his TV boxes and other Android
+
+`[14:11]` **Speaker 1**: devices with 1.3 million backdoors already.
+
+`[14:16]` **Speaker 1**: So you can start arguing, is this being part of a
+
+`[14:19]` **Speaker 1**: botnet or is it being part of a residential proxy
+
+`[14:23]` **Speaker 1**: network?
+
+`[14:27]` **Speaker 1**: The issues with those big networks,
+
+`[14:30]` **Speaker 1**: either if it is a residential proxy network or a
+
+`[14:34]` **Speaker 1**: botnet, they have sometimes millions of devices
+
+`[14:39]` **Speaker 1**: included.
+
+`[14:41]` **Speaker 1**: And when you look at standard protection mechanisms
+
+`[14:45]` **Speaker 1**: from DDoS providers as on Arbor,
+
+`[14:48]` **Speaker 1**: which are targeting bad IP addresses which are part of
+
+`[14:53]` **Speaker 1**: botnets, it's nowadays sometimes a little bit
+
+`[14:58]` **Speaker 1**: difficult to catch all those devices in those large
+
+`[15:02]` **Speaker 1**: networks.
+
+`[15:04]` **Speaker 1**: What we can do is uh we can target the devices who are
+
+`[15:09]` **Speaker 1**: commanding them, command and control devices or
+
+`[15:13]` **Speaker 1**: stealing devices for those residential uh networks.
+
+`[15:18]` **Speaker 1**: And we can for example monitor if within your
+
+`[15:21]` **Speaker 1**: organization there are devices which are part of those
+
+`[15:25]` **Speaker 1**: botnets or part of those residential proxy networks.
+
+`[15:30]` **Speaker 1**: We can give you a message for it and you can try to
+
+`[15:34]` **Speaker 1**: target those devices internally and clean them up.
+
+`[15:43]` **Speaker 1**: Yeah, that's what I already said.
+
+`[15:47]` **Speaker 1**: Um so all those brings to brings us to changes
+
+`[15:53]` **Speaker 1**: maybe in your defense mechanism.
+
+`[15:57]` **Speaker 1**: So we have two conclusions.
+
+`[16:00]` **Speaker 1**: One is for providers and one is for enterprises.
+
+`[16:05]` **Speaker 1**: For providers is basically they need to increase their
+
+`[16:10]` **Speaker 1**: mitigation capacity.
+
+`[16:12]` **Speaker 1**: Uh what also happens sometimes is that the the attacks
+
+`[16:16]` **Speaker 1**: are especially for smaller providers starting to over
+
+`[16:20]` **Speaker 1**: overwhelm their edge routers when they are very big
+
+`[16:22]` **Speaker 1**: attacks.
+
+`[16:24]` **Speaker 1**: But um yes, just get in touch with our company when
+
+`[16:28]` **Speaker 1**: you have already a solution from us and see if we can
+
+`[16:32]` **Speaker 1**: help you increase it, modernize it.
+
+`[16:35]` **Speaker 1**: For enterprises, it still means um it goes
+
+`[16:40]` **Speaker 1**: more and more directed towards a hybrid protection
+
+`[16:45]` **Speaker 1**: solution.
+
+`[16:46]` **Speaker 1**: Hybrid protection solution means that yes,
+
+`[16:50]` **Speaker 1**: you have your provider or you have your cloud um DDoS
+
+`[16:55]` **Speaker 1**: protection service which is roughly responsible for
+
+`[16:59]` **Speaker 1**: the large volumetric attacks for or for attacks which
+
+`[17:03]` **Speaker 1**: are detected for attacks which are responsible for a
+
+`[17:07]` **Speaker 1**: longer period of time.
+
+`[17:10]` **Speaker 1**: But in addition to that, you need local devices,
+
+`[17:15]` **Speaker 1**: um on-premise devices which usually are transparently
+
+`[17:19]` **Speaker 1**: between your firewall and your edge router and which
+
+`[17:23]` **Speaker 1**: can detect and intercept directly small volume
+
+`[17:28]` **Speaker 1**: attacks, targeted attacks even up to layer seven
+
+`[17:31]` **Speaker 1**: attacks.
+
+`[17:34]` **Speaker 1**: So basically you have a combined solution.
+
+`[17:38]` **Speaker 1**: As a customer, you have your inline devices,
+
+`[17:41]` **Speaker 1**: on-prem devices which protect you against smaller
+
+`[17:45]` **Speaker 1**: attacks which can go up to layer seven,
+
+`[17:47]` **Speaker 1**: which can protect you against short attacks,
+
+`[17:51]` **Speaker 1**: but obviously still the best inline device will not
+
+`[17:55]` **Speaker 1**: help you if the volume attack is so big that it fills
+
+`[17:59]` **Speaker 1**: up your internet capacity.
+
+`[18:01]` **Speaker 1**: And when this happens, you need um a a solution which
+
+`[18:06]` **Speaker 1**: can protect you against large volumes which either is
+
+`[18:10]` **Speaker 1**: the DDoS protection of your provider or your cloud
+
+`[18:14]` **Speaker 1**: provider like for example Arbor Cloud.
+
+`[18:18]` **Speaker 1**: As I mentioned in the first slide,
+
+`[18:19]` **Speaker 1**: we as Arbor are market leader in terms of provider
+
+`[18:24]` **Speaker 1**: DDoS protection and very often what we can offer you
+
+`[18:28]` **Speaker 1**: is when you have a provider who is using Arbor
+
+`[18:32]` **Speaker 1**: technology and you you utilize uh local devices
+
+`[18:38]` **Speaker 1**: provided by Arbor NetScout, then those devices can
+
+`[18:42]` **Speaker 1**: interact with each other.
+
+`[18:43]` **Speaker 1**: So basically when you have a local attack and you see
+
+`[18:47]` **Speaker 1**: uh certain thresholds are overcome,
+
+`[18:51]` **Speaker 1**: then those local devices can send a message to your
+
+`[18:55]` **Speaker 1**: provider devices and then the provider can directly
+
+`[18:59]` **Speaker 1**: initiate local BGP routing that all the incoming
+
+`[19:03]` **Speaker 1**: traffic is routed with his dedicated scrubbing center
+
+`[19:08]` **Speaker 1**: and the attack is cleaned there already.
+
+`[19:11]` **Speaker 1**: So again, we're happy to get in touch with you if you
+
+`[19:15]` **Speaker 1**: have any um interest in meeting with us,
+
+`[19:18]` **Speaker 1**: if you have any specific questions,
+
+`[19:22]` **Speaker 1**: we will help you to find a solution or try to answer
+
+`[19:26]` **Speaker 1**: your questions.
+
+`[19:30]` **Speaker 1**: Okay, that's it from my side from NetScout
+
+`[19:36]` **Speaker 1**: Arbor.
+
+`[19:37]` **Speaker 1**: Thank you very much for being part of this
+
+`[19:41]` **Speaker 1**: presentation and we wish you a nice day.
+
+`[19:59]` **Speaker 1**: Um hello Mr.
+
+`[20:01]` **Speaker 1**: Finner. Yeah, I will um send you the link.
+
+`[20:04]` **Speaker 1**: Um I will send it to the list of email participants
+
+`[20:09]` **Speaker 1**: and then you can find the report for download.
+
+`[20:30]` **Speaker 1**: Okay, thank you very much everybody.
+
+`[20:31]` **Speaker 1**: Have a nice day.
+
+---
+
+## 🌐 多語言翻譯對照
+
+### 語言: 繁體中文 (zh-TW)
+
+`[00:00]` **原文**: Good morning, ladies and gentlemen.
+> **譯文**: 早安，各位女士與先生。
+
+`[00:02]` **原文**: My My name is Alexander Plossdorf from Netscout and
+> **譯文**: 我 我是來自 Netscout 的 Alexander Plossdorf，
+
+`[00:07]` **原文**: I'm presenting our newest DDoS threat intelligence
+> **譯文**: 我今天要發表我們最新的 DDoS 威脅情報
+
+`[00:12]` **原文**: report.
+> **譯文**: 報告。
+
+`[00:14]` **原文**: When you have any questions, you can ask them via the
+> **譯文**: 如果您有任何問題，可以透過
+
+`[00:17]` **原文**: chat functionality and if I see them,
+> **譯文**: 聊天功能提出，如果我看到了，
+
+`[00:21]` **原文**: I try to go over your questions.
+> **譯文**: 我會試著回答您的問題。
+
+`[00:26]` **原文**: You can also download our report from our website at
+> **譯文**: 您也可以從我們的網站下載報告，網址為
+
+`[00:30]` **原文**: www.netscout.com.
+> **譯文**: www.netscout.com。
+
+`[00:34]` **原文**: And we as Netscout Arbor are market leader
+> **譯文**: 而我們 Netscout Arbor 作為
+
+`[00:39]` **原文**: on DDoS protection for providers.
+> **譯文**: 針對營運商的 DDoS 防護市場領導者，
+
+`[00:43]` **原文**: This helps us to be able to read about two-thirds of
+> **譯文**: 這讓我們能夠讀取大約三分之二的
+
+`[00:47]` **原文**: the routed internet traffic and all the attacks which
+> **譯文**: 導向網際網路流量，以及所有在
+
+`[00:51]` **原文**: are going on on this place.
+> **譯文**: 此處發生的攻擊。
+
+`[00:53]` **原文**: So therefore, we claim we have the most reliable
+> **譯文**: 因此，我們聲稱我們擁有最可靠的
+
+`[00:57]` **原文**: numbers about which kinds of attacks occurred in the
+> **譯文**: 數據，涵蓋過去半年內發生了哪些
+
+`[01:01]` **原文**: last half year, how many attacks and what is changing
+> **譯文**: 類型的攻擊、攻擊數量有多少，以及 DDoS
+
+`[01:07]` **原文**: in the DDoS environment.
+> **譯文**: 環境有什麼轉變。
+
+`[01:11]` **原文**: So what we generally see is that there are not really
+> **譯文**: 所以我們普遍看到的是，其實並沒有
+
+`[01:17]` **原文**: newer DDoS attacks,
+> **譯文**: 更新的 DDoS 攻擊，
+
+`[01:20]` **原文**: but the the number of DDoS attacks is growing and the
+> **譯文**: 而是 DDoS 攻擊的數量在增長，且
+
+`[01:24]` **原文**: scale of DDoS attacks is growing.
+> **譯文**: DDoS 攻擊的規模也在增長。
+
+`[01:27]` **原文**: What we also see is, I will go into more details later
+> **譯文**: 我們也發現，我稍後會深入說明，
+
+`[01:32]` **原文**: on. What we also see is more direct path attacks.
+> **譯文**: 我們也發現有更多直接路徑攻擊。
+
+`[01:38]` **原文**: So where the attacker direct attacks a target in
+> **譯文**: 也就是攻擊者直接攻擊某個目標，
+
+`[01:42]` **原文**: comparison to attacks where we had multiple
+> **譯文**: 相較於那種我們有多個
+
+`[01:47]` **原文**: targets like carpet bombing.
+> **譯文**: 目標的攻擊，像是地毯式轟炸。
+
+`[01:50]` **原文**: We see a change in DDoS for higher and we see a
+> **譯文**: 我們看到 DDoS 出現更高的變化，我們也看到
+
+`[01:56]` **原文**: general changes in what's going on.
+> **譯文**: 現狀發生了整體的轉變。
+
+`[02:01]` **原文**: So this report is about the state of DDoS attacks in
+> **譯文**: 所以這份報告是有關於 2026 年
+
+`[02:06]` **原文**: the first half of 2026 from January to
+> **譯文**: 上半年（從一月到
+
+`[02:11]` **原文**: June.
+> **譯文**: 六月）的 DDoS 攻擊狀況。
+
+`[02:14]` **原文**: Globally in this time,
+> **譯文**: 在這段期間的全球範圍內，
+
+`[02:17]` **原文**: we counted about 9 million attacks and
+> **譯文**: 我們統計了大約 900 萬次攻擊，而
+
+`[02:23]` **原文**: 45% of those attacks there in EMEA,
+> **譯文**: 其中 45% 的攻擊發生在 EMEA 地區，
+
+`[02:27]` **原文**: Europe, Middle East and Africa.
+> **譯文**: 即歐洲、中東和非洲。
+
+`[02:29]` **原文**: So the biggest share about 4.1 million.
+> **譯文**: 佔了最大比例，大約 410 萬次。
+
+`[02:34]` **原文**: North America had about 1.5 million roughly.
+> **譯文**: 北美大約有 150 萬次左右。
+
+`[02:39]` **原文**: South America around 1.1 million and Asia Pacific had
+> **譯文**: 南美洲約有 110 萬次，而亞太地區則有
+
+`[02:44]` **原文**: almost 2 million attacks.
+> **譯文**: 將近 200 萬次攻擊。
+
+`[02:47]` **原文**: So still the biggest share of attacks is in Europe.
+> **譯文**: 所以佔攻擊最大比例的依然是歐洲。
+
+`[02:56]` **原文**: So what I mentioned earlier, we do not really see new
+> **譯文**: 正如我稍早提到的，我們其實沒有看到
+
+`[03:00]` **原文**: attacks.
+> **譯文**: 新的攻擊。
+
+`[03:02]` **原文**: We see an an increase in attacks.
+> **譯文**: 我們看到的是攻擊有所增加。
+
+`[03:05]` **原文**: So when you look at the last one and a half years,
+> **譯文**: 所以當你看看過去一年半，
+
+`[03:09]` **原文**: so in compared to that in this year,
+> **譯文**: 相較之下，在今年，
+
+`[03:12]` **原文**: especially in the first three months,
+> **譯文**: 特別是在前三個月裡，
+
+`[03:15]` **原文**: we had a raise about roughly 20%.
+> **譯文**: 我們大約有 20% 的成長。
+
+`[03:19]` **原文**: So you see it's always a little bit oscillating
+> **譯文**: 所以你可以看到它每天總是有些許波動，
+
+`[03:25]` **原文**: daily, but in general the trend is that the attacks
+> **譯文**: 但整體趨勢是攻擊
+
+`[03:29]` **原文**: increased very strong in the first three months and
+> **譯文**: 在前三個月裡強勁增長，且
+
+`[03:33]` **原文**: they are keeping this number of attacks.
+> **譯文**: 他們正維持這個攻擊數量。
+
+`[03:37]` **原文**: So
+> **譯文**: 所以
+
+`[03:42]` **原文**: And what is more concerning,
+> **譯文**: 而更讓人擔憂的是，
+
+`[03:45]` **原文**: at least in my view, is the we have a rise in attacks
+> **譯文**: 至少在我看來，攻擊數量有所上升
+
+`[03:51]` **原文**: with higher damage potential.
+> **譯文**: 且具備更高的破壞潛力。
+
+`[03:53]` **原文**: So I mentioned earlier, overall at all we had about 9
+> **譯文**: 所以我稍早提到，總體而言我們大約有 9
+
+`[03:58]` **原文**: million attacks and the attacks with high damage point
+> **譯文**: 百萬次攻擊，而具備高破壞潛力的
+
+`[04:03]` **原文**: potential is around 1,000.
+> **譯文**: 攻擊大約有 1,000 次。
+
+`[04:06]` **原文**: So that's not very much not very much in the total
+> **譯文**: 所以這在總數中所佔的比例
+
+`[04:10]` **原文**: percentage.
+> **譯文**: 其實非常少。
+
+`[04:11]` **原文**: But when you look at the growth over those high
+> **譯文**: 但當你檢視這些高潛力攻擊的
+
+`[04:15]` **原文**: potential attacks, this is a growth about five times
+> **譯文**: 成長幅度時，這大約是成長了五倍
+
+`[04:19]` **原文**: to the last monitored quarter,
+> **譯文**: 相較於上一個監測季度，
+
+`[04:22]` **原文**: like more than 500% growth.
+> **譯文**: 也就是超過 500% 的成長。
+
+`[04:25]` **原文**: What does it mean?
+> **譯文**: 這代表什麼意思？
+
+`[04:26]` **原文**: Those high damage potential attacks are attacks where
+> **譯文**: 這些高破壞潛力的攻擊是指那些
+
+`[04:30]` **原文**: the volume either is above 1 terabit per second
+> **譯文**: 流量大於每秒 1 太位元 (Tbps)
+
+`[04:36]` **原文**: or 1 gigabit 1 giga packet per second.
+> **譯文**: 或每秒 1 吉位封包 (Gpps) 的攻擊。
+
+`[04:40]` **原文**: So one above 1 billion packets per second.
+> **譯文**: 也就是每秒超過 10 億個封包。
+
+`[04:45]` **原文**: So those attacks are in the total scale are relatively
+> **譯文**: 所以這些攻擊在整體規模中相對
+
+`[04:49]` **原文**: low, but when they occur, they can create a very high
+> **譯文**: 較低，但當它們發生時，能造成
+
+`[04:55]` **原文**: damage.
+> **譯文**: 非常嚴重的破壞。
+
+`[04:56]` **原文**: Um So when you look down who is doing those attacks,
+> **譯文**: 嗯，所以當你檢視究竟是誰在發動這些攻擊時，
+
+`[05:01]` **原文**: that's a very small set of high capacity botnets.
+> **譯文**: 那是一小群高容量的殭屍網路 (botnets)。
+
+`[05:05]` **原文**: And interestingly enough, those botnets are very often
+> **譯文**: 而且有趣的是，這些殭屍網路非常經常
+
+`[05:09]` **原文**: brought down with coordinated efforts and then a
+> **譯文**: 透過協同努力而被打掉，然後過個
+
+`[05:13]` **原文**: couple of weeks later they came back under another
+> **譯文**: 幾星期後，它們又以另一個
+
+`[05:16]` **原文**: name and they start again.
+> **譯文**: 名字捲土重來，並重新開始。
+
+`[05:20]` **原文**: Another reason why those attacks are increasing is
+> **譯文**: 這些攻擊之所以增加的另一個原因是
+
+`[05:24]` **原文**: when you look at the per node capacity of the devices
+> **譯文**: 當你查看這些殭屍網路所包含的
+
+`[05:28]` **原文**: included in those botnets,
+> **譯文**: 設備之單節點容量時，
+
+`[05:31]` **原文**: they have higher performance.
+> **譯文**: 它們擁有更高的效能。
+
+`[05:32]` **原文**: Look at your smart TV.
+> **譯文**: 看看你的智慧型電視。
+
+`[05:34]` **原文**: What is your network connectivity from your smart TV,
+> **譯文**: 從你的智慧型電視到你的邊緣路由器，
+
+`[05:37]` **原文**: from your edge router?
+> **譯文**: 你的網路連線能力是什麼？
+
+`[05:39]` **原文**: So all those devices are faster now,
+> **譯文**: 所以所有這些設備現在都更快了，
+
+`[05:42]` **原文**: have more processing capacity.
+> **譯文**: 擁有更多的處理能力。
+
+`[05:44]` **原文**: So with a botnet with a given sum of
+> **譯文**: 因此，對於一個包含特定數量
+
+`[05:50]` **原文**: devices included in it, I can generate more traffic.
+> **譯文**: 設備的殭屍網路，我可以產生更多流量。
+
+`[05:57]` **原文**: From the attack methodology,
+> **譯文**: 從攻擊方法論來看，
+
+`[06:02]` **原文**: again, all the attacks are rising,
+> **譯文**: 同樣地，所有的攻擊都在上升，
+
+`[06:05]` **原文**: but direct path attacks where somebody is direct
+> **譯文**: 但與反射放大攻擊相比，
+
+`[06:08]` **原文**: attacking a target in comparison to reflection
+> **譯文**: 某人直接攻擊目標的直接路徑
+
+`[06:13]` **原文**: amplification attacks are rising faster.
+> **譯文**: 攻擊上升得更快。
+
+`[06:17]` **原文**: Okay.
+> **譯文**: 好的。
+
+`[06:19]` **原文**: Also what we see is about 95% or 95.5%
+> **譯文**: 我們也發現大約 95% 或 95.5%
+
+`[06:25]` **原文**: of those attacks are attacking a single target
+> **譯文**: 的攻擊都在攻擊某個組織或
+
+`[06:30]` **原文**: of a given organization or enterprise.
+> **譯文**: 企業的單一目標。
+
+`[06:34]` **原文**: But we still see an increase in carpet bombing attack.
+> **譯文**: 但我們仍然看到地毯式轟炸攻擊有所增加。
+
+`[06:39]` **原文**: Now they are risen to 4 and a half percent of the
+> **譯文**: 現在，這類攻擊已上升至佔 4.5%
+
+`[06:42]` **原文**: attacks.
+> **譯文**: 的攻擊量。
+
+`[06:43]` **原文**: Carpet bombing means somebody is not attacking just
+> **譯文**: 地毯式轟炸意味著攻擊者不只攻擊
+
+`[06:47]` **原文**: one target, maybe a web server or DNS server,
+> **譯文**: 單一目標，例如網頁伺服器或 DNS 伺服器，
+
+`[06:51]` **原文**: but they are attacking the whole network,
+> **譯文**: 而是攻擊整個網路，
+
+`[06:53]` **原文**: which is needs different methods to detect and to
+> **譯文**: 這需要不同的方法來進行偵測與
+
+`[06:57]` **原文**: mitigate.
+> **譯文**: 緩解。
+
+`[07:02]` **原文**: When we look at the protocols,
+> **譯文**: 當我們檢視通訊協日時，
+
+`[07:05]` **原文**: still the biggest part which is used is UDP traffic
+> **譯文**: 佔最大宗的仍然是 UDP 流量，
+
+`[07:10]` **原文**: followed by TCP traffic.
+> **譯文**: 其次則是 TCP 流量。
+
+`[07:14]` **原文**: All those methods shared the rise in the number of
+> **譯文**: 所有這些方法都顯示攻擊數量有所上升，
+
+`[07:17]` **原文**: attacks and we still have a growing number of attacks
+> **譯文**: 且我們仍然看到越來越多與
+
+`[07:22]` **原文**: which are related to DNS either using DNS server for
+> **譯文**: DNS 相關的攻擊，無論是利用 DNS 伺服器進行
+
+`[07:27]` **原文**: amplification or reflection attacks or directly
+> **譯文**: 放大或反射攻擊，還是直接
+
+`[07:31]` **原文**: attacking DNS servers, for example,
+> **譯文**: 攻擊 DNS 伺服器，例如
+
+`[07:34]` **原文**: with query floods.
+> **譯文**: 透過查詢洪水攻擊（query floods）。
+
+`[07:35]` **原文**: So when you are using your own DNS server,
+> **譯文**: 因此，當你使用自己的 DNS 伺服器時，
+
+`[07:41]` **原文**: it is strongly recommended to have specific protection
+> **譯文**: 強烈建議針對你的 DNS 服務
+
+`[07:45]` **原文**: mechanism for your DNS service.
+> **譯文**: 配備特定的防護機制。
+
+`[07:53]` **原文**: When you look at how providers can mitigate attacks,
+> **譯文**: 當我們探討供應商如何緩解攻擊時，
+
+`[07:59]` **原文**: so they have different options.
+> **譯文**: 他們有多種不同的選擇。
+
+`[08:01]` **原文**: They can try to mitigate their attacks on their
+> **譯文**: 他們可以嘗試在其
+
+`[08:06]` **原文**: switches or edge routers via flowspec,
+> **譯文**: 交換器或邊緣路由器上透過 Flowspec 來緩解攻擊，
+
+`[08:09]` **原文**: which is a protocol to configure those routers to
+> **譯文**: 這是一種用來設定這些路由器以
+
+`[08:13]` **原文**: handle certain protocols.
+> **譯文**: 處理特定通訊協的協定。
+
+`[08:16]` **原文**: They can black hole those attacks,
+> **譯文**: 他們可以將這些攻擊進行黑洞路由，
+
+`[08:19]` **原文**: which means they just block the target IP,
+> **譯文**: 這意味著他們只是阻擋了目標 IP，
+
+`[08:23]` **原文**: which doesn't have the victim,
+> **譯文**: 這並不能保護受害者，
+
+`[08:25]` **原文**: but it helps the provider to keep his infrastructure
+> **譯文**: 但它有助於服務供應商保持其基礎設施
+
+`[08:28]` **原文**: clean.
+> **譯文**: 乾淨。
+
+`[08:29]` **原文**: And the best result still the providers get when they
+> **譯文**: 而供應商獲得最好的結果仍然是當他們
+
+`[08:33]` **原文**: use our dedicated TMS appliances where the attack
+> **譯文**: 使用我們專用的 TMS 設備時，攻擊
+
+`[08:38]` **原文**: traffic is specifically routed through those
+> **譯文**: 流量會被專門導向這些
+
+`[08:41]` **原文**: appliances and then they work as a scrubbing center
+> **譯文**: 設備，然後它們就像清洗中心一樣
+
+`[08:45]` **原文**: and clean all those attacks.
+> **譯文**: 並清除所有這些攻擊。
+
+`[08:50]` **原文**: Now, there are some changes in the DDoS for higher
+> **譯文**: 現在，高階市場的 DDoS 也有了一些
+
+`[08:54]` **原文**: market. So we're looking at the darknet where all
+> **譯文**: 變化。所以我們來看看暗網，那裡所有的
+
+`[08:59]` **原文**: those attacker groups sell their attacks and what we
+> **譯文**: 攻擊者群體都在兜售他們的攻擊，而我們
+
+`[09:04]` **原文**: monitored first is that it seems to be some
+> **譯文**: 首先監控到的是似乎存在某種
+
+`[09:10]` **原文**: distribution network.
+> **譯文**: 分發網路。
+
+`[09:12]` **原文**: So there are very few, I can say vendors like attacker
+> **譯文**: 所以只有極少數，我可以說是像攻擊者
+
+`[09:17]` **原文**: groups and then they have a distribution net of shared
+> **譯文**: 群體這樣的供應商，然後他們擁有共用
+
+`[09:21]` **原文**: storefronts.
+> **譯文**: 店面的分發網路。
+
+`[09:22]` **原文**: So they have different websites where you can purchase
+> **譯文**: 因此他們有不同的網站可以購買
+
+`[09:25]` **原文**: those attacks, but they very often come back to the
+> **譯文**: 這些攻擊，但它們往往會追溯到
+
+`[09:29]` **原文**: same attackers.
+> **譯文**: 相同的攻擊者。
+
+`[09:35]` **原文**: What is also interesting is that when you look
+> **譯文**: 同樣有趣的是，當你檢視
+
+`[09:41]` **原文**: at the attacks from the last three years,
+> **譯文**: 過去三年的攻擊時，
+
+`[09:44]` **原文**: so we we took 2023 as a references 100%
+> **譯文**: 也就是我們以 2023 年作為 100% 的基準
+
+`[09:50]` **原文**: and then looked about the time slots so which attack
+> **譯文**: 然後檢視時間區段，看看哪個攻擊
+
+`[09:55]` **原文**: durations grew the fastest.
+> **譯文**: 持續時間增長最快。
+
+`[09:59]` **原文**: And we see over this time that the amount of attacks
+> **譯文**: 我們也發現，在這段期間內，攻擊次數
+
+`[10:04]` **原文**: under one minute almost has doubled and attacks
+> **譯文**: 在不到一分鐘內的幾乎翻倍，而攻擊
+
+`[10:09]` **原文**: under two minutes has grown about 40%.
+> **譯文**: 在不到兩分鐘內的則成長了約 40%。
+
+`[10:14]` **原文**: Why?
+> **譯文**: 為什麼？
+
+`[10:15]` **原文**: Because when you look at how provider protection
+> **譯文**: 因為當你檢視供應商的保護
+
+`[10:18]` **原文**: mechanisms work, they are usually based on netflow
+> **譯文**: 機制如何運作時，它們通常是基於 Netflow
+
+`[10:22]` **原文**: data, statistical data from the routers on the edge.
+> **譯文**: 資料，也就是來自邊緣路由器上的統計資料。
+
+`[10:27]` **原文**: And usually those data are generated every minute and
+> **譯文**: 通常這些資料每分鐘產生一次，
+
+`[10:32]` **原文**: then it takes some time to to distribute the attack
+> **譯文**: 然後需要一些時間來分發攻擊
+
+`[10:36]` **原文**: mechanism.
+> **譯文**: 緩解機制。
+
+`[10:37]` **原文**: So when you stay under this minute,
+> **譯文**: 所以當你把時間控制在一分鐘以內，
+
+`[10:41]` **原文**: basically there is no protection against this attack.
+> **譯文**: 基本上針對這種攻擊就沒有任何保護措施。
+
+`[10:45]` **原文**: So the attack can work and then after one or two
+> **譯文**: 因此攻擊可以得逞，然後在一兩分鐘過後，
+
+`[10:49]` **原文**: minutes all the mitigation mechanisms on the provider
+> **譯文**: 供應商側的所有緩解機制
+
+`[10:52]` **原文**: side are in place and then they cannot then they can
+> **譯文**: 才會就位，然後他們才能夠
+
+`[10:55]` **原文**: mitigate it.
+> **譯文**: 進行緩解。
+
+`[10:56]` **原文**: So very often attackers try to stay under this number.
+> **譯文**: 所以攻擊者非常常試圖將時間控制在這個數字以下。
+
+`[11:06]` **原文**: We also see a change in which kinds of
+> **譯文**: 我們也看到所提供的
+
+`[11:12]` **原文**: attacks are offered.
+> **譯文**: 攻擊類型發生了變化。
+
+`[11:14]` **原文**: So pure volumetric attacks have a big impact,
+> **譯文**: 因此，單純的流量型攻擊影響很大，
+
+`[11:18]` **原文**: but they are not the biggest number of attacks.
+> **譯文**: 但它們並非攻擊數量最多的。
+
+`[11:22]` **原文**: Normally it is relatively easy to protect against pure
+> **譯文**: 通常防範單純的流量型攻擊
+
+`[11:27]` **原文**: volumetric attacks.
+> **譯文**: 是相對容易的。
+
+`[11:30]` **原文**: And again, we can assume that most of the organization
+> **譯文**: 再者，我們可以假設大多數的組織
+
+`[11:34]` **原文**: have some kind of provider based or cloud based DDoS
+> **譯文**: 已經具備某種基於供應商或雲端的 DDoS
+
+`[11:38]` **原文**: protection in place already and attackers try now to
+> **譯文**: 防護機制，而攻擊者現在正試圖
+
+`[11:44]` **原文**: to circumvent those protection mechanisms.
+> **譯文**: 繞過這些防護機制。
+
+`[11:47]` **原文**: So what they are doing is they are shifting from
+> **譯文**: 所以他們的做法是從
+
+`[11:50]` **原文**: volumetric attacks in the direction of layer 4
+> **譯文**: 流量型攻擊轉向第 4 層
+
+`[11:55]` **原文**: attacks, TCP state attacks,
+> **譯文**: 攻擊、TCP 狀態攻擊、
+
+`[11:58]` **原文**: out of sequence and so on,
+> **譯文**: 亂序攻擊等等，
+
+`[12:00]` **原文**: which maybe do not need so much volume but can still
+> **譯文**: 這些攻擊或許不需要那麼大的流量，但仍然可以
+
+`[12:04]` **原文**: fill the state tables of firewalls,
+> **譯文**: 填滿防火牆、
+
+`[12:07]` **原文**: load balancers, web servers and can bring down those
+> **譯文**: 負載平衡器、網頁伺服器的狀態表，並使這些
+
+`[12:11]` **原文**: devices.
+> **譯文**: 設備癱瘓。
+
+`[12:16]` **原文**: Yeah, there's a new wording when we look at those big
+> **譯文**: 是的，當我們審視這些大型攻擊網路時，有一個新的用語，
+
+`[12:21]` **原文**: attack networks, we now make a distinction between
+> **譯文**: 我們現在會區分
+
+`[12:26]` **原文**: botnets and residential proxy networks.
+> **譯文**: 殭屍網路與住宅代理網路。
+
+`[12:32]` **原文**: So the impact what a botnet does when there is a
+> **譯文**: 因此，當發生
+
+`[12:36]` **原文**: attack based on botnets or when there is an attack
+> **譯文**: 基於殭屍網路的攻擊或基於
+
+`[12:39]` **原文**: based on residential proxy networks is basically the
+> **譯文**: 住宅代理網路的攻擊時，其造成的影響基本上是
+
+`[12:45]` **原文**: same. The difference is how they are created.
+> **譯文**: 一樣的。差別在於它們是如何建立的。
+
+`[12:48]` **原文**: Traditionally botnets are based on malware.
+> **譯文**: 傳統上，殭屍網路是基於惡意軟體。
+
+`[12:52]` **原文**: So somebody downloaded a file,
+> **譯文**: 也就是有人下載了一個檔案，
+
+`[12:55]` **原文**: downloaded a certain wrong software and then
+> **譯文**: 下載了某種錯誤的軟體，然後
+
+`[13:01]` **原文**: suddenly the device, the mobile phone,
+> **譯文**: 突然之間，該設備、行動電話、
+
+`[13:03]` **原文**: the computer, whatever was part of this botnet.
+> **譯文**: 電腦或任何裝置就成了這個殭屍網路的一部分。
+
+`[13:08]` **原文**: With residential proxy networks,
+> **譯文**: 對於住宅代理網路而言，
+
+`[13:10]` **原文**: it's a little bit different because usually either the
+> **譯文**: 情況有點不同，因為通常不是
+
+`[13:15]` **原文**: end users, the participants
+> **譯文**: 終端使用者、參與者
+
+`[13:21]` **原文**: go there on their own.
+> **譯文**: 會自行前往該處。
+
+`[13:23]` **原文**: So I can download apps with the App Store and I can
+> **譯文**: 所以我可以透過 App Store 下載應用程式，並且可以
+
+`[13:27]` **原文**: say I want to be part of a residential proxy network.
+> **譯文**: 表示我想成為住宅代理網路的一部分。
+
+`[13:33]` **原文**: Part of those are even legal because they can be used
+> **譯文**: 其中一部分甚至合法，因為它們可被
+
+`[13:36]` **原文**: from companies to stress your network and just figure
+> **譯文**: 公司用來對你的網路進行壓力測試，藉此找出
+
+`[13:39]` **原文**: out how good are your protection mechanisms.
+> **譯文**: 你的防護機制到底有多好。
+
+`[13:43]` **原文**: But also they can be illegal because somebody can
+> **譯文**: 但它們也可能是非法的，因為有人可以
+
+`[13:46]` **原文**: basically rent your mobile device and make it part of
+> **譯文**: 基本上租用你的行動裝置，並將其變成
+
+`[13:50]` **原文**: an attacking network.
+> **譯文**: 攻擊網路的一部分。
+
+`[13:52]` **原文**: What also happens is that providers from from certain
+> **譯文**: 另一個情況是，某些裝置的
+
+`[13:57]` **原文**: devices can start renting it out because a couple of
+> **譯文**: 供應商可能會開始出租它們，因為幾個
+
+`[14:02]` **原文**: weeks ago I saw something where from the get-go a
+> **譯文**: 星期前我看到一則報導，有個中國
+
+`[14:07]` **原文**: Chinese vendor sold his TV boxes and other Android
+> **譯文**: 供應商從一開始販售電視盒和其他 Android
+
+`[14:11]` **原文**: devices with 1.3 million backdoors already.
+> **譯文**: 裝置時，就已經植入了 130 萬個後門。
+
+`[14:16]` **原文**: So you can start arguing, is this being part of a
+> **譯文**: 所以你可能會開始爭論，這究竟是成為
+
+`[14:19]` **原文**: botnet or is it being part of a residential proxy
+> **譯文**: 殭屍網路的一部分，還是成為住宅代理
+
+`[14:23]` **原文**: network?
+> **譯文**: 網路的一部分？
+
+`[14:27]` **原文**: The issues with those big networks,
+> **譯文**: 這些大型網路的問題在於，
+
+`[14:30]` **原文**: either if it is a residential proxy network or a
+> **譯文**: 無論是住宅代理網路還是
+
+`[14:34]` **原文**: botnet, they have sometimes millions of devices
+> **譯文**: 殭屍網路，它們有時都包含了
+
+`[14:39]` **原文**: included.
+> **譯文**: 數百萬臺裝置。
+
+`[14:41]` **原文**: And when you look at standard protection mechanisms
+> **譯文**: 當你檢視來自 DDoS 供應商（如 Arbor）的
+
+`[14:45]` **原文**: from DDoS providers as on Arbor,
+> **譯文**: 標準防護機制時，
+
+`[14:48]` **原文**: which are targeting bad IP addresses which are part of
+> **譯文**: 這些機制針對的是身為
+
+`[14:53]` **原文**: botnets, it's nowadays sometimes a little bit
+> **譯文**: 殭屍網路，現在有時候要抓出
+
+`[14:58]` **原文**: difficult to catch all those devices in those large
+> **譯文**: 那些大型網路中的所有這些設備會有點
+
+`[15:02]` **原文**: networks.
+> **譯文**: 困難。
+
+`[15:04]` **原文**: What we can do is uh we can target the devices who are
+> **譯文**: 我們能做的是，呃，我們可以針對
+
+`[15:09]` **原文**: commanding them, command and control devices or
+> **譯文**: 指揮它們的設備、命令與控制設備，或
+
+`[15:13]` **原文**: stealing devices for those residential uh networks.
+> **譯文**: 是針對這些住宅呃網路竊取資料的設備。
+
+`[15:18]` **原文**: And we can for example monitor if within your
+> **譯文**: 而且我們例如可以監控在您的
+
+`[15:21]` **原文**: organization there are devices which are part of those
+> **譯文**: 組織內部是否有設備屬於這些
+
+`[15:25]` **原文**: botnets or part of those residential proxy networks.
+> **譯文**: 殭屍網路，或是屬於這些住宅代理網路的一部分。
+
+`[15:30]` **原文**: We can give you a message for it and you can try to
+> **譯文**: 我們可以為此提供您訊息，而您可以試著
+
+`[15:34]` **原文**: target those devices internally and clean them up.
+> **譯文**: 在內部針對這些設備並將其清除。
+
+`[15:43]` **原文**: Yeah, that's what I already said.
+> **譯文**: 對，這就是我剛剛已經說過的。
+
+`[15:47]` **原文**: Um so all those brings to brings us to changes
+> **譯文**: 嗯，所以這一切都會為我們的
+
+`[15:53]` **原文**: maybe in your defense mechanism.
+> **譯文**: 防禦機制帶來改變。
+
+`[15:57]` **原文**: So we have two conclusions.
+> **譯文**: 所以我們有兩個結論。
+
+`[16:00]` **原文**: One is for providers and one is for enterprises.
+> **譯文**: 一個是針對服務供應商，另一個是針對企業。
+
+`[16:05]` **原文**: For providers is basically they need to increase their
+> **譯文**: 對於服務供應商而言，基本上他們需要提升其
+
+`[16:10]` **原文**: mitigation capacity.
+> **譯文**: 緩解能力。
+
+`[16:12]` **原文**: Uh what also happens sometimes is that the the attacks
+> **譯文**: 呃，有時候也會發生這樣的情況，就是攻擊
+
+`[16:16]` **原文**: are especially for smaller providers starting to over
+> **譯文**: 特別是對小型供應商而言，開始
+
+`[16:20]` **原文**: overwhelm their edge routers when they are very big
+> **譯文**: 壓垮他們的邊緣路由器，當這些是
+
+`[16:22]` **原文**: attacks.
+> **譯文**: 非常大規模的攻擊時。
+
+`[16:24]` **原文**: But um yes, just get in touch with our company when
+> **譯文**: 但是，是的，當您已經擁有我們的
+
+`[16:28]` **原文**: you have already a solution from us and see if we can
+> **譯文**: 解決方案時，請與我們公司聯繫，
+
+`[16:32]` **原文**: help you increase it, modernize it.
+> **譯文**: 看看我們是否能幫您提升與升級它。
+
+`[16:35]` **原文**: For enterprises, it still means um it goes
+> **譯文**: 對企業而言，這仍然意味著它們正
+
+`[16:40]` **原文**: more and more directed towards a hybrid protection
+> **譯文**: 越來越朝向混合式防護
+
+`[16:45]` **原文**: solution.
+> **譯文**: 解決方案發展。
+
+`[16:46]` **原文**: Hybrid protection solution means that yes,
+> **譯文**: 混合式防護解決方案意味著，沒錯，
+
+`[16:50]` **原文**: you have your provider or you have your cloud um DDoS
+> **譯文**: 你有你的供應商，或者你有你的雲端 DDoS
+
+`[16:55]` **原文**: protection service which is roughly responsible for
+> **譯文**: 防護服務，該服務大致負責
+
+`[16:59]` **原文**: the large volumetric attacks for or for attacks which
+> **譯文**: 大型流量攻擊，或是針對
+
+`[17:03]` **原文**: are detected for attacks which are responsible for a
+> **譯文**: 被檢測出的攻擊，這些攻擊持續的
+
+`[17:07]` **原文**: longer period of time.
+> **譯文**: 時間較長。
+
+`[17:10]` **原文**: But in addition to that, you need local devices,
+> **譯文**: 但除此之外，你需要本地設備，
+
+`[17:15]` **原文**: um on-premise devices which usually are transparently
+> **譯文**: 也就是地端設備，通常它們透明地
+
+`[17:19]` **原文**: between your firewall and your edge router and which
+> **譯文**: 位於你的防火牆與邊緣路由器之間，並且能夠
+
+`[17:23]` **原文**: can detect and intercept directly small volume
+> **譯文**: 直接檢測並攔截小流量
+
+`[17:28]` **原文**: attacks, targeted attacks even up to layer seven
+> **譯文**: 攻擊、針對性攻擊，甚至最高到第七層的
+
+`[17:31]` **原文**: attacks.
+> **譯文**: 攻擊。
+
+`[17:34]` **原文**: So basically you have a combined solution.
+> **譯文**: 所以基本上你擁有的是一個綜合解決方案。
+
+`[17:38]` **原文**: As a customer, you have your inline devices,
+> **譯文**: 作為客戶，你有你的直列式設備、
+
+`[17:41]` **原文**: on-prem devices which protect you against smaller
+> **譯文**: 地端設備，它們能保護你免受較小
+
+`[17:45]` **原文**: attacks which can go up to layer seven,
+> **譯文**: 攻擊的侵害，這些攻擊最高可達第七層，
+
+`[17:47]` **原文**: which can protect you against short attacks,
+> **譯文**: 並且可以保護你免受短期攻擊，
+
+`[17:51]` **原文**: but obviously still the best inline device will not
+> **譯文**: 但顯然地，即使是最好的直列式設備也
+
+`[17:55]` **原文**: help you if the volume attack is so big that it fills
+> **譯文**: 無法幫到你，如果流量攻擊大到塞滿了
+
+`[17:59]` **原文**: up your internet capacity.
+> **譯文**: 你的網寬容量。
+
+`[18:01]` **原文**: And when this happens, you need um a a solution which
+> **譯文**: 而當這種情況發生時，你需要一個
+
+`[18:06]` **原文**: can protect you against large volumes which either is
+> **譯文**: 能夠保護你免受大流量攻擊的解決方案，該方案
+
+`[18:10]` **原文**: the DDoS protection of your provider or your cloud
+> **譯文**: 來自您的供應商或雲端供應商的 DDoS 防護，
+
+`[18:14]` **原文**: provider like for example Arbor Cloud.
+> **譯文**: 例如 Arbor Cloud。
+
+`[18:18]` **原文**: As I mentioned in the first slide,
+> **譯文**: 就像我在第一張投影片中所提到的，
+
+`[18:19]` **原文**: we as Arbor are market leader in terms of provider
+> **譯文**: 我們 Arbor 是供應商 DDoS 防護領域的
+
+`[18:24]` **原文**: DDoS protection and very often what we can offer you
+> **譯文**: 市場領導者，而我們通常能為您提供的是，
+
+`[18:28]` **原文**: is when you have a provider who is using Arbor
+> **譯文**: 當您的供應商正在使用 Arbor 技術，
+
+`[18:32]` **原文**: technology and you you utilize uh local devices
+> **譯文**: 且您使用由 Arbor NetScout 所提供的
+
+`[18:38]` **原文**: provided by Arbor NetScout, then those devices can
+> **譯文**: 本地設備時，這些設備就能夠
+
+`[18:42]` **原文**: interact with each other.
+> **譯文**: 彼此互動。
+
+`[18:43]` **原文**: So basically when you have a local attack and you see
+> **譯文**: 所以基本上，當您遭遇本地攻擊並發現
+
+`[18:47]` **原文**: uh certain thresholds are overcome,
+> **譯文**: 某些閾值被突破時，
+
+`[18:51]` **原文**: then those local devices can send a message to your
+> **譯文**: 這些本地設備就能夠發送訊息給您的
+
+`[18:55]` **原文**: provider devices and then the provider can directly
+> **譯文**: 供應商設備，接著供應商就能直接
+
+`[18:59]` **原文**: initiate local BGP routing that all the incoming
+> **譯文**: 啟動本地 BGP 路由，讓所有進來的
+
+`[19:03]` **原文**: traffic is routed with his dedicated scrubbing center
+> **譯文**: 流量都被導向其專屬的清洗中心，
+
+`[19:08]` **原文**: and the attack is cleaned there already.
+> **譯文**: 攻擊在那裡就已經被清洗掉了。
+
+`[19:11]` **原文**: So again, we're happy to get in touch with you if you
+> **譯文**: 所以再次強調，如果您有任何興趣與我們見面、
+
+`[19:15]` **原文**: have any um interest in meeting with us,
+> **譯文**: 或是如果您有任何具體問題，
+
+`[19:18]` **原文**: if you have any specific questions,
+> **譯文**: 我們都很樂意與您聯繫，
+
+`[19:22]` **原文**: we will help you to find a solution or try to answer
+> **譯文**: 我們將協助您尋找解決方案或試著回答
+
+`[19:26]` **原文**: your questions.
+> **譯文**: 您的問題。
+
+`[19:30]` **原文**: Okay, that's it from my side from NetScout
+> **譯文**: 好的，以上就是我來自 NetScout
+
+`[19:36]` **原文**: Arbor.
+> **譯文**: Arbor 的報告內容。
+
+`[19:37]` **原文**: Thank you very much for being part of this
+> **譯文**: 非常感謝各位參與這場簡報，
+
+`[19:41]` **原文**: presentation and we wish you a nice day.
+> **譯文**: 祝各位有個美好的一天。
+
+`[19:59]` **原文**: Um hello Mr.
+> **譯文**: 嗯，你好，費納
+
+`[20:01]` **原文**: Finner. Yeah, I will um send you the link.
+> **譯文**: 先生。對的，我會嗯把連結寄給你。
+
+`[20:04]` **原文**: Um I will send it to the list of email participants
+> **譯文**: 嗯，我會把它寄給電子郵件參與者清單
+
+`[20:09]` **原文**: and then you can find the report for download.
+> **譯文**: 然後你就可以找到下載的報告。
+
+`[20:30]` **原文**: Okay, thank you very much everybody.
+> **譯文**: 好的，非常感謝大家。
+
+`[20:31]` **原文**: Have a nice day.
+> **譯文**: 祝你有美好的一天。
+

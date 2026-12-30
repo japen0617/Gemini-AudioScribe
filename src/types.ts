@@ -65,6 +65,58 @@ export interface ProofreadRecord {
   previousSummary?: AIAnalysisSummary;
 }
 
+export interface VoiceAsset {
+  id: string;
+  displayName: string;
+  type: 'prebuilt' | 'replicated' | 'prompted';
+  language?: string;
+  gender?: string;
+  description?: string;
+  stored?: boolean;
+  voiceKey?: string;
+  createdAt?: string;
+  expiresAt?: string;
+}
+
+export interface DubbingParagraph {
+  id: string;
+  index: number;
+  speaker: string;
+  segmentIds: number[];
+  start: number;
+  end: number;
+  startTimeStr: string;
+  endTimeStr: string;
+  sourceText: string;
+  text: string;
+  voiceId: string;
+  style?: string;
+  status: 'idle' | 'pending' | 'generating' | 'done' | 'error';
+  error?: string;
+  audioDuration?: number;
+  modelUsed?: string;
+  audioKey?: string;
+}
+
+export interface DubbingMixerSettings {
+  mode: 'pure' | 'mixed';
+  originalVolume: number; // 0 to 0.40 (0.125 ≈ -18 dB)
+  dubbingVolume: number;  // 0.5 to 1.5
+  maxSpeedUp: number;     // 1.0 to 1.25
+}
+
+export interface DubbingProjectState {
+  targetLanguage: string;
+  modelPreference: 'auto' | 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts';
+  defaultStyle: string;
+  speakerVoiceMap: Record<string, string>;
+  paragraphs: DubbingParagraph[];
+  mixer: DubbingMixerSettings;
+  mixedAudioKey?: string;
+  pureAudioKey?: string;
+  updatedAt?: string;
+}
+
 export interface TranscriptionProject {
   id: string;
   title: string;
@@ -81,13 +133,19 @@ export interface TranscriptionProject {
   sourceLanguage?: string;
   transcriptionEngine?: string;
   customVocabulary?: string[];
+  diarizationEnabled?: boolean;
+  speakerMap?: Record<string, string>;
+  sourceGcsUri?: string;
+  transportMode?: 'files_api' | 'gcs_uri' | 'inline_compressed' | 'chunked_wav';
   proofreadRecord?: ProofreadRecord;
+  dubbing?: DubbingProjectState;
   fullTranscript: string;
   segments: SubtitleSegment[];
   summary: AIAnalysisSummary;
   translations: Record<string, TranslationResult>; // keyed by langCode, e.g. "en", "ja"
   audioBlobUrl?: string; // cached in memory or IndexedDB
   audioBase64?: string;
+  sourceVideoKey?: string; // IndexedDB key for original uploaded video (for one-click MP4 muxing)
 }
 
 export type PlatformType = 'auto' | 'gemini_api' | 'agent_platform';

@@ -22,11 +22,11 @@ import {
   getAudioBlob,
 } from './utils/db';
 import {
-  fileToBase64,
   sliceAudioFile,
   optimizeAudioFile,
   extractAudioFromVideo,
   isVideoFile,
+  isCompressedAudioFile,
 } from './utils/audioUtils';
 
 const API_CONFIG_STORAGE_KEY = 'audioscribe_custom_api_config';
@@ -399,6 +399,140 @@ export default function App() {
     }
   };
 
+  // Helper to upload large audio files (>14 MB) in 8 MB chunks for server assembly & Gemini Files API
+  const uploadLargeFileInChunks = async (
+    file: Blob,
+    fileName: string,
+    mimeType: string,
+    onProgress?: (percent: number, currentChunk: number, totalChunks: number) => void
+  ): Promise<{ ok: boolean; uploadId?: string; error?: string }> => {
+    const CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB chunks (well below Cloud Run 32 MB limit)
+    const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_BYTES));
+    const uploadId = `up_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+    for (let i = 0; i < totalChunks; i++) {
+      const start = i * CHUNK_BYTES;
+      const end = Math.min(file.size, start + CHUNK_BYTES);
+      const chunkBlob = file.slice(start, end);
+
+      const qs = new URLSearchParams({
+        uploadId,
+        chunkIndex: String(i),
+        totalChunks: String(totalChunks),
+        fileName,
+        mimeType: mimeType || 'audio/mp3',
+      });
+
+      const headers = getRequestHeaders();
+      headers['Content-Type'] = 'application/octet-stream';
+
+      let ok = false;
+      let lastErr = '';
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const res = await fetch(`/api/upload-chunk?${qs.toString()}`, {
+            method: 'POST',
+            headers,
+            body: chunkBlob,
+          });
+          const parsed = await parseApiResponse(res);
+          if (parsed.ok) {
+            ok = true;
+            break;
+          }
+          lastErr = parsed.error || `分片 ${i + 1} 上傳失敗`;
+        } catch (err: any) {
+          lastErr = err?.message || '網路錯誤';
+        }
+        if (attempt < 3) await new Promise((r) => setTimeout(r, attempt * 1200));
+      }
+
+      if (!ok) {
+        return { ok: false, error: lastErr || `大檔分片 ${i + 1}/${totalChunks} 上傳失敗` };
+      }
+
+      const pct = Math.round(((i + 1) / totalChunks) * 100);
+      onProgress?.(pct, i + 1, totalChunks);
+    }
+
+    return { ok: true, uploadId };
+  };
+
+  // Helper to submit JSON-based async transcribe jobs (Gemini Files API uploadId or Agent Platform GCS URI)
+  const safeApiPostTranscribeJson = async (
+    body: Record<string, any>,
+    onStageUpdate?: (stage: string, elapsedSec?: number) => void
+  ): Promise<{ ok: boolean; data?: any; error?: string; isAuthError?: boolean; status?: number }> => {
+    try {
+      const submitRes = await fetch('/api/transcribe-job', {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify(body),
+      });
+      const submitParsed = await parseApiResponse(submitRes);
+      if (!submitParsed.ok) return submitParsed;
+
+      const jobId: string | undefined = submitParsed.data?.jobId;
+      if (!jobId) return submitParsed;
+      if (submitParsed.data?.stage) onStageUpdate?.(submitParsed.data.stage, 0);
+
+      const pollStartMs = Date.now();
+      const maxPollWaitMs = 900_000; // 15 min wait ceiling for multi-hour Files API / GCS recordings
+      let consecutivePollErrors = 0;
+
+      while (Date.now() - pollStartMs < maxPollWaitMs) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        try {
+          const pollRes = await fetch(`/api/transcribe-job/${encodeURIComponent(jobId)}`, {
+            method: 'GET',
+            cache: 'no-store',
+          });
+          if (pollRes.status === 502 || pollRes.status === 503 || pollRes.status === 504 || pollRes.status === 429) {
+            consecutivePollErrors++;
+            if (consecutivePollErrors <= 8) {
+              await new Promise((r) => setTimeout(r, Math.min(4000, consecutivePollErrors * 1000)));
+              continue;
+            }
+            return { ok: false, status: pollRes.status, error: `伺服器輪詢暫時忙碌 (${pollRes.status})` };
+          }
+          const pollParsed = await parseApiResponse(pollRes);
+          if (!pollParsed.ok) {
+            consecutivePollErrors++;
+            if (consecutivePollErrors <= 4 && !pollParsed.isAuthError) continue;
+            return pollParsed;
+          }
+          consecutivePollErrors = 0;
+          const pollData = pollParsed.data;
+          if (pollData?.status === 'processing') {
+            if (pollData.stage) onStageUpdate?.(pollData.stage, pollData.elapsedSec);
+            continue;
+          }
+          if (pollData?.status === 'completed') {
+            return { ok: true, data: pollData.result, status: 200 };
+          }
+          if (pollData?.status === 'failed') {
+            return {
+              ok: false,
+              error: pollData.error || '語音轉錄失敗',
+              isAuthError: Boolean(pollData.isAuthError),
+              status: pollData.httpStatus || 500,
+            };
+          }
+        } catch (pollErr: any) {
+          consecutivePollErrors++;
+          if (consecutivePollErrors <= 8) {
+            await new Promise((r) => setTimeout(r, Math.min(4000, consecutivePollErrors * 1000)));
+            continue;
+          }
+          return { ok: false, error: pollErr?.message || '查詢轉錄進度時網路中斷' };
+        }
+      }
+      return { ok: false, status: 504, error: '長音訊轉錄等待逾時，請改用分段模式重試。' };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || '無法連線至後端伺服器' };
+    }
+  };
+
   // Helper to upload raw binary audio Blob via async job queue (eliminates Cloud Run / proxy 502/504 timeouts)
   const safeApiPostAudio = async (
     audioBlob: Blob,
@@ -408,6 +542,7 @@ export default function App() {
       offsetSeconds?: number;
       audioDuration?: number;
       generateSummary?: boolean;
+      enableDiarization?: boolean;
       fileName?: string;
       customVocabulary?: string[];
     },
@@ -419,6 +554,7 @@ export default function App() {
     if (typeof params.offsetSeconds === 'number') qs.set('offsetSeconds', String(params.offsetSeconds));
     if (typeof params.audioDuration === 'number') qs.set('audioDuration', String(params.audioDuration));
     if (typeof params.generateSummary === 'boolean') qs.set('generateSummary', String(params.generateSummary));
+    if (typeof params.enableDiarization === 'boolean') qs.set('enableDiarization', String(params.enableDiarization));
     if (params.fileName) qs.set('fileName', params.fileName);
 
     const buildUploadHeaders = () => {
@@ -629,7 +765,8 @@ export default function App() {
   // ---------------- TRANSCRIPTION PIPELINE ----------------
 
   const handleStartProcessing = async (config: {
-    audioFile: File | Blob;
+    audioFile?: File | Blob;
+    gcsUri?: string;
     fileName: string;
     mimeType: string;
     duration: number;
@@ -637,24 +774,54 @@ export default function App() {
     languageHint: string;
     targetTranslationLang?: string;
     generateSummary: boolean;
+    enableDiarization: boolean;
     chunkDurationMinutes?: number;
     customVocabulary?: string[];
   }) => {
     const {
       audioFile,
+      gcsUri,
       fileName,
       mimeType,
       duration,
-      isOver30Minutes,
       languageHint,
       targetTranslationLang,
       generateSummary,
-      chunkDurationMinutes = 3,
+      enableDiarization,
+      chunkDurationMinutes = 0,
       customVocabulary,
     } = config;
 
-    const chunkDurationSec = Math.max(30, Math.round(chunkDurationMinutes * 60));
-    const shouldChunk = isOver30Minutes || duration > chunkDurationSec || audioFile.size > 8 * 1024 * 1024;
+    const isAgentPlatform = apiConfig.platform === 'agent_platform';
+    const isGcsMode = Boolean(gcsUri);
+    const isVideo = !isGcsMode && Boolean(audioFile && (isVideoFile(audioFile) || isVideoFile(fileName)));
+    const isCompressed = !isGcsMode && !isVideo && Boolean(audioFile && isCompressedAudioFile(audioFile, fileName));
+    const INLINE_LIMIT_BYTES = 14 * 1024 * 1024;
+
+    // Determine effective transport strategy
+    const forcedDiarizationChunking = !isGcsMode && enableDiarization && duration > 890;
+    const isSmartFullMode = !chunkDurationMinutes || chunkDurationMinutes <= 0;
+    const effectiveChunkMin = forcedDiarizationChunking
+      ? Math.min(14, isSmartFullMode ? 14 : chunkDurationMinutes)
+      : isSmartFullMode
+      ? 14
+      : Math.min(14, chunkDurationMinutes);
+    const chunkDurationSec = Math.max(30, Math.round(effectiveChunkMin * 60));
+
+    // When do we use Files API vs Chunking vs Inline Compressed?
+    const useFilesApiFullFile =
+      !isGcsMode &&
+      !isAgentPlatform &&
+      !forcedDiarizationChunking &&
+      isSmartFullMode &&
+      Boolean(audioFile && (audioFile.size > INLINE_LIMIT_BYTES || isVideo));
+
+    const shouldChunk =
+      !isGcsMode &&
+      !useFilesApiFullFile &&
+      (forcedDiarizationChunking ||
+        (!isSmartFullMode && duration > chunkDurationMinutes * 60) ||
+        Boolean(audioFile && isAgentPlatform && audioFile.size > INLINE_LIMIT_BYTES));
 
     setIsProcessing(true);
     setProcessingFileName(fileName);
@@ -662,23 +829,43 @@ export default function App() {
     setProcessingError(null);
     setCurrentStepIndex(0);
 
-    const isVideo = isVideoFile(audioFile) || isVideoFile(fileName);
-
-    // Build initial steps
+    // Build initial steps dynamically for the chosen route
     const initialSteps: ProcessingStep[] = [
       {
         id: 'inspect',
-        label: '檔案長度偵測與格式分析',
+        label: isGcsMode ? 'GCS 雲端路徑檢查' : '檔案長度偵測與傳輸路由分析',
         status: 'in_progress',
-        detail: `長度約 ${Math.round(duration)} 秒${isVideo ? ' (偵測到視訊檔案)' : ''}${shouldChunk ? ` (啟用自訂 ${chunkDurationMinutes} 分鐘分段切割)` : ''}`,
+        detail: isGcsMode
+          ? `目標路徑：${gcsUri}`
+          : `長度約 ${Math.round(duration)} 秒${isVideo ? '（視訊檔）' : ''}${
+              forcedDiarizationChunking
+                ? ' · 開啟人聲標註且 >15 分鐘，將自動切為 ≤14 分鐘並統整跨段講者'
+                : useFilesApiFullFile
+                ? ' · 智慧整檔模式（Gemini Files API 直傳）'
+                : shouldChunk
+                ? ` · 分段模式（每段 ${effectiveChunkMin} 分鐘）`
+                : isCompressed
+                ? ' · 保留原始壓縮格式直傳'
+                : ' · 單段直接辨識'
+            }`,
       },
       ...(isVideo
         ? [
             {
               id: 'extract_audio',
-              label: 'MP4 視訊純音軌抽取 (排除畫面減少 90% 體積)',
+              label: 'MP4 視訊純音軌抽取（排除畫面減少 90% 體積）',
               status: 'waiting' as const,
-              detail: 'Web Audio 正在解碼並分離視訊與 16kHz 高保真純音訊',
+              detail: 'Web Audio 正在解碼並分離視訊與純音訊軌道',
+            },
+          ]
+        : []),
+      ...(useFilesApiFullFile
+        ? [
+            {
+              id: 'upload_files_api',
+              label: '大檔分片上傳至伺服器並提交 Gemini Files API',
+              status: 'waiting' as const,
+              detail: '以 8 MB 安全分片組裝後轉交 Gemini Files API（支援最高 2 GB / 8 小時）',
             },
           ]
         : []),
@@ -686,9 +873,11 @@ export default function App() {
         ? [
             {
               id: 'slice',
-              label: `音訊智能分段切割 (自訂每段 ${chunkDurationMinutes} 分鐘)`,
+              label: forcedDiarizationChunking
+                ? `靜音切點分段（≤${effectiveChunkMin} 分鐘，符合人聲標註上限）`
+                : `音訊智能分段切割（每段 ${effectiveChunkMin} 分鐘）`,
               status: 'waiting' as const,
-              detail: `利用 16kHz 高保真降採樣將長音訊切割為 ${chunkDurationMinutes} 分鐘片段`,
+              detail: '尋找靜音谷底進行無損分段，避免切斷單字',
             },
           ]
         : []),
@@ -696,13 +885,25 @@ export default function App() {
         id: 'transcribe',
         label: 'Gemini Transcribe 1 語音辨識與逐字時間軸對齊',
         status: 'waiting',
-        detail: '以原生逐字時間戳直接組裝 SRT 字幕（必要時自動切換 Gemini 3.5 + VAD 備援）',
+        detail: enableDiarization
+          ? '原生逐字時間戳 ＋ 人聲標註（說話者分離）'
+          : '原生逐字時間戳直接組裝 SRT 字幕（必要時自動切換 3.5 + VAD 備援）',
       },
+      ...(shouldChunk && enableDiarization
+        ? [
+            {
+              id: 'reconcile_speakers',
+              label: 'AI 跨段講者編號統整（Gemini Helium）',
+              status: 'waiting' as const,
+              detail: '比對各段語境與交界對話，確保全片講者編號一致',
+            },
+          ]
+        : []),
       {
         id: 'summary',
         label: 'AI 核心摘要、重點與主題章節萃取',
         status: 'waiting',
-        detail: '提取執行摘要、條列式核心要點與待辦清單',
+        detail: '產出純文字執行摘要、核心要點與帶時間戳主題章節',
       },
       ...(targetTranslationLang
         ? [
@@ -710,7 +911,7 @@ export default function App() {
               id: 'translate',
               label: `多語言字幕翻譯 (${SUPPORTED_LANGUAGES.find((l) => l.code === targetTranslationLang)?.name || targetTranslationLang})`,
               status: 'waiting' as const,
-              detail: '對齊時間戳生成雙語與翻譯字幕檔',
+              detail: '1:1 錨點鎖定翻譯與時間軸精準對齊',
             },
           ]
         : []),
@@ -734,17 +935,19 @@ export default function App() {
       let stepIdx = 1;
       setCurrentStepIndex(stepIdx);
 
-      let workingAudioFile: File | Blob = audioFile;
+      let workingAudioFile: File | Blob | undefined = audioFile;
       let workingDuration = duration;
+      let workingMimeType = mimeType;
 
       // Video Extraction Step
-      if (isVideo) {
+      if (isVideo && workingAudioFile) {
         updateStep('extract_audio', 'in_progress', '正在從視訊檔案中分離純音軌並封裝為 16kHz WAV...');
-        const extracted = await extractAudioFromVideo(audioFile, (pct, msg) => {
+        const extracted = await extractAudioFromVideo(workingAudioFile, (_pct, msg) => {
           updateStep('extract_audio', 'in_progress', msg);
         });
         workingAudioFile = extracted.audioBlob;
         workingDuration = extracted.duration;
+        workingMimeType = 'audio/wav';
         updateStep(
           'extract_audio',
           'completed',
@@ -760,23 +963,125 @@ export default function App() {
       let finalSummary: any = null;
       let chunksMeta: AudioChunkMeta[] = [];
       let usedEngine: string | undefined;
+      let transportModeUsed: TranscriptionProject['transportMode'] = isGcsMode
+        ? 'gcs_uri'
+        : useFilesApiFullFile
+        ? 'files_api'
+        : shouldChunk
+        ? 'chunked_wav'
+        : isCompressed
+        ? 'inline_compressed'
+        : 'chunked_wav';
 
-      // If over chunking threshold or large audio, slice audio into custom duration chunks (16kHz mono = ~5.7MB for 3min)
-      if (shouldChunk) {
-        updateStep('slice', 'in_progress', `正在利用 Web Audio 進行高保真 16kHz 降採樣與分段切割 (每段 ${chunkDurationMinutes} 分鐘)...`);
+      if (isGcsMode && gcsUri) {
+        // ---------------- ROUTE 1: Gemini Platform GCS URI Direct Transcription ----------------
+        updateStep('transcribe', 'in_progress', `正在透過 Gemini Platform 直接讀取 ${gcsUri}...`);
+        const apiResult = await safeApiPostTranscribeJson(
+          {
+            gcsUri,
+            mimeType: workingMimeType,
+            languageHint,
+            audioDuration: workingDuration,
+            generateSummary: false,
+            enableDiarization,
+            fileName,
+            customVocabulary,
+          },
+          (stage, elapsedSec) => {
+            const timeHint = typeof elapsedSec === 'number' && elapsedSec > 0 ? ` (${elapsedSec}s)` : '';
+            updateStep('transcribe', 'in_progress', `${stage}${timeHint}`);
+          }
+        );
+
+        if (!apiResult.ok) {
+          if (apiResult.isAuthError) setIsApiSettingsOpen(true);
+          throw new Error(apiResult.error || 'GCS 雲端路徑轉錄失敗');
+        }
+
+        const data = apiResult.data;
+        usedEngine = data.engineUsed;
+        transportModeUsed = 'gcs_uri';
+        combinedTranscript = data.fullTranscript || '';
+        allSegments = data.segments || [];
+        finalSummary = data.summary;
+        if (allSegments.length > 0 && workingDuration <= 0) {
+          workingDuration = Math.ceil(allSegments[allSegments.length - 1].end || 0);
+        }
+        updateStep('transcribe', 'completed', `GCS 雲端整檔轉錄完成，產出 ${allSegments.length} 條 SRT 字幕句`);
+      } else if (useFilesApiFullFile && workingAudioFile) {
+        // ---------------- ROUTE 2: Google AI Studio Chunked Upload -> Gemini Files API Single Call ----------------
+        updateStep('upload_files_api', 'in_progress', '正在以 8 MB 分片上傳至伺服器...');
+        const upRes = await uploadLargeFileInChunks(
+          workingAudioFile,
+          fileName,
+          workingMimeType || workingAudioFile.type || 'audio/mp3',
+          (pct, cur, total) => {
+            updateStep('upload_files_api', 'in_progress', `分片上傳至伺服器：${cur}/${total} 片 (${pct}%)`);
+          }
+        );
+        if (!upRes.ok || !upRes.uploadId) {
+          throw new Error(upRes.error || '大檔分片上傳失敗');
+        }
+        updateStep('upload_files_api', 'completed', '大檔組裝完成，已移交 Gemini Files API');
+        stepIdx++;
+        setCurrentStepIndex(stepIdx);
+
+        updateStep('transcribe', 'in_progress', '正在透過 Gemini Files API 進行整檔原生逐字辨識...');
+        const apiResult = await safeApiPostTranscribeJson(
+          {
+            uploadedFileId: upRes.uploadId,
+            mimeType: workingMimeType || workingAudioFile.type || 'audio/mp3',
+            languageHint,
+            audioDuration: workingDuration,
+            generateSummary: false,
+            enableDiarization,
+            fileName,
+            customVocabulary,
+          },
+          (stage, elapsedSec) => {
+            const timeHint = typeof elapsedSec === 'number' && elapsedSec > 0 ? ` (${elapsedSec}s)` : '';
+            updateStep('transcribe', 'in_progress', `${stage}${timeHint}`);
+          }
+        );
+
+        if (!apiResult.ok) {
+          if (apiResult.isAuthError) setIsApiSettingsOpen(true);
+          throw new Error(apiResult.error || 'Files API 整檔轉錄失敗');
+        }
+
+        const data = apiResult.data;
+        usedEngine = data.engineUsed;
+        transportModeUsed = data.transportMode || 'files_api';
+        combinedTranscript = data.fullTranscript || '';
+        allSegments = data.segments || [];
+        finalSummary = data.summary;
+        updateStep(
+          'transcribe',
+          'completed',
+          `Files API 單次整檔轉錄完成（${data.nativeWordCount ? `${data.nativeWordCount} 詞，` : ''}共 ${allSegments.length} 條字幕）`
+        );
+      } else if (shouldChunk && workingAudioFile) {
+        // ---------------- ROUTE 3: Silence-Aligned Chunking (+ AI Cross-Segment Speaker Reconciliation) ----------------
+        updateStep('slice', 'in_progress', `正在尋找靜音切點並分段切割（每段 ≤${effectiveChunkMin} 分鐘）...`);
         const slices = await sliceAudioFile(workingAudioFile, chunkDurationSec, (pct, cur, total) => {
           setChunkProgress({ current: cur, total });
           updateStep('slice', 'in_progress', `正在切割片段 ${cur} / ${total} (${pct}%)`);
         });
 
-        updateStep('slice', 'completed', `成功完成 ${slices.length} 個片段切割 (每段 ${chunkDurationMinutes} 分鐘)`);
+        updateStep('slice', 'completed', `成功完成 ${slices.length} 個靜音切點片段（每段 ≤${effectiveChunkMin} 分鐘）`);
         stepIdx++;
         setCurrentStepIndex(stepIdx);
 
-        // Process each chunk with pacing and resilient retry
         updateStep('transcribe', 'in_progress', `正在轉錄片段 1 / ${slices.length}...`);
-        
+
         let globalSegmentId = 1;
+        const chunkSegmentGroups: Array<{
+          chunkIndex: number;
+          startSec: number;
+          endSec: number;
+          segments: any[];
+        }> = [];
+
         for (let i = 0; i < slices.length; i++) {
           const slice = slices[i];
           setChunkProgress({ current: i + 1, total: slices.length });
@@ -786,7 +1091,6 @@ export default function App() {
             `正在上傳並轉錄片段 ${i + 1} / ${slices.length} (時間戳: ${Math.round(slice.startSec)}s ~ ${Math.round(slice.endSec)}s)...`
           );
 
-          // Pacing delay between chunk API calls to prevent 429 quota bursts
           if (i > 0) {
             await new Promise((resolve) => setTimeout(resolve, 800));
           }
@@ -805,6 +1109,7 @@ export default function App() {
                 offsetSeconds: slice.startSec,
                 audioDuration: slice.duration,
                 generateSummary: false,
+                enableDiarization,
                 fileName,
                 customVocabulary,
               },
@@ -814,29 +1119,20 @@ export default function App() {
               }
             );
 
-            if (apiResult.ok) {
-              break;
-            }
-
+            if (apiResult.ok) break;
             if (apiResult.isAuthError) {
               setIsApiSettingsOpen(true);
               throw new Error(`片段 ${i + 1} 授權未通過: ${apiResult.error || '請確認 API 金鑰是否有效且具備存取權限'}`);
             }
-
             if (apiResult.status === 413) {
               throw new Error(`片段 ${i + 1} 轉錄失敗: ${apiResult.error}`);
             }
-
             if (chunkAttempt < maxChunkAttempts) {
               const waitTime = chunkAttempt * 2000;
-              const retryReason =
-                apiResult.status === 429
-                  ? '遭遇速率限制'
-                  : `伺服器暫時回應異常 (${apiResult.status || '網路'})`;
               updateStep(
                 'transcribe',
                 'in_progress',
-                `片段 ${i + 1} ${retryReason}，將於 ${waitTime / 1000} 秒後自動重試 (第 ${chunkAttempt}/${maxChunkAttempts} 次)...`
+                `片段 ${i + 1} 暫時忙碌，將於 ${waitTime / 1000} 秒後自動重試 (第 ${chunkAttempt}/${maxChunkAttempts} 次)...`
               );
               await new Promise((resolve) => setTimeout(resolve, waitTime));
             }
@@ -847,17 +1143,22 @@ export default function App() {
           }
 
           const data = apiResult.data;
-          if (data.engineUsed) {
-            usedEngine = data.engineUsed;
-          }
+          if (data.engineUsed) usedEngine = data.engineUsed;
           combinedTranscript += (combinedTranscript ? '\n\n' : '') + (data.fullTranscript || '');
 
           const remappedSegments = (data.segments || []).map((seg: any) => ({
             ...seg,
             id: globalSegmentId++,
+            _chunkIndex: i,
           }));
 
           allSegments.push(...remappedSegments);
+          chunkSegmentGroups.push({
+            chunkIndex: i,
+            startSec: slice.startSec,
+            endSec: slice.endSec,
+            segments: remappedSegments,
+          });
 
           chunksMeta.push({
             chunkIndex: i,
@@ -880,10 +1181,67 @@ export default function App() {
             ? '備援引擎 Gemini 3.5 Transcribe + VAD 短窗'
             : 'Gemini 語音引擎';
         updateStep('transcribe', 'completed', `全體 ${slices.length} 個片段轉錄完成（${engineSummaryText}，共 ${allSegments.length} 條字幕）`);
-      } else {
-        // Single chunk process with binary upload, async polling & resilient retries
+
+        // Cross-segment AI Speaker Reconciliation when diarization is enabled across >1 chunks
+        if (enableDiarization && chunkSegmentGroups.length > 1) {
+          stepIdx++;
+          setCurrentStepIndex(stepIdx);
+          updateStep('reconcile_speakers', 'in_progress', 'Gemini Helium 正在比對跨段講者語境與交界對話...');
+          const recRes = await safeApiPost('/api/reconcile-speakers', {
+            chunks: chunkSegmentGroups.map((g) => ({
+              chunkIndex: g.chunkIndex,
+              startSec: g.startSec,
+              endSec: g.endSec,
+              segments: g.segments.map((s) => ({
+                id: s.id,
+                start: s.start,
+                end: s.end,
+                speaker: s.speaker,
+                text: s.text,
+              })),
+            })),
+            languageHint,
+          });
+
+          if (recRes.ok && Array.isArray(recRes.data?.mappings) && recRes.data.mappings.length > 0) {
+            const mapLookup = new Map<string, string>();
+            for (const m of recRes.data.mappings) {
+              mapLookup.set(`${m.chunkIndex}::${String(m.rawSpeaker || '').trim()}`, String(m.unifiedSpeaker || '').trim());
+            }
+            const uniqueUnified = new Set<string>();
+            allSegments = allSegments.map((seg) => {
+              const key = `${seg._chunkIndex}::${String(seg.speaker || '').trim()}`;
+              const unified = mapLookup.get(key) || seg.speaker;
+              if (unified) uniqueUnified.add(unified);
+              const { _chunkIndex, ...cleanSeg } = seg;
+              return { ...cleanSeg, speaker: unified };
+            });
+            updateStep(
+              'reconcile_speakers',
+              'completed',
+              `跨段講者統整完成（共識別 ${uniqueUnified.size} 位一致講者，模型：${recRes.data.modelUsed || 'gemini-helium'}）`
+            );
+          } else {
+            allSegments = allSegments.map(({ _chunkIndex, ...cleanSeg }) => cleanSeg);
+            updateStep('reconcile_speakers', 'completed', '已保留各段原始講者標籤');
+          }
+        } else {
+          allSegments = allSegments.map(({ _chunkIndex, ...cleanSeg }) => cleanSeg);
+        }
+      } else if (workingAudioFile) {
+        // ---------------- ROUTE 4: Direct Inline (Preserve Compressed Audio OR Adaptive WAV <= 14 MB) ----------------
         updateStep('transcribe', 'in_progress', 'Gemini Transcribe 1 正在進行語音轉錄與逐字時間戳對齊...');
-        const optimized = await optimizeAudioFile(workingAudioFile);
+        let payloadBlob: Blob = workingAudioFile;
+        let payloadMime: string = workingMimeType || workingAudioFile.type || 'audio/mp3';
+
+        if (isCompressed && workingAudioFile.size <= INLINE_LIMIT_BYTES) {
+          // Keep original compact MP3/M4A/AAC/OGG/WebM without 10x WAV expansion!
+          transportModeUsed = 'inline_compressed';
+        } else {
+          const optimized = await optimizeAudioFile(workingAudioFile);
+          payloadBlob = optimized.blob;
+          payloadMime = optimized.mimeType;
+        }
 
         let apiResult: any = null;
         let singleAttempt = 0;
@@ -892,13 +1250,14 @@ export default function App() {
         while (singleAttempt < maxSingleAttempts) {
           singleAttempt++;
           apiResult = await safeApiPostAudio(
-            optimized.blob,
+            payloadBlob,
             {
-              mimeType: optimized.mimeType,
+              mimeType: payloadMime,
               languageHint,
               offsetSeconds: 0,
               audioDuration: workingDuration,
               generateSummary: false,
+              enableDiarization,
               fileName,
               customVocabulary,
             },
@@ -908,29 +1267,20 @@ export default function App() {
             }
           );
 
-          if (apiResult.ok) {
-            break;
-          }
-
+          if (apiResult.ok) break;
           if (apiResult.isAuthError) {
             setIsApiSettingsOpen(true);
             throw new Error(apiResult.error || 'API 授權未通過');
           }
-
           if (apiResult.status === 413) {
             throw new Error(apiResult.error || '音訊檔案超過上限');
           }
-
           if (singleAttempt < maxSingleAttempts) {
             const waitTime = singleAttempt * 2000;
-            const retryReason =
-              apiResult.status === 429
-                ? '遭遇速率限制'
-                : `伺服器暫時回應異常 (${apiResult.status || '網路'})`;
             updateStep(
               'transcribe',
               'in_progress',
-              `${retryReason}，將於 ${waitTime / 1000} 秒後自動重試 (第 ${singleAttempt}/${maxSingleAttempts} 次)...`
+              `伺服器暫時忙碌，將於 ${waitTime / 1000} 秒後自動重試 (第 ${singleAttempt}/${maxSingleAttempts} 次)...`
             );
             await new Promise((resolve) => setTimeout(resolve, waitTime));
           }
@@ -942,6 +1292,7 @@ export default function App() {
 
         const data = apiResult.data;
         usedEngine = data.engineUsed;
+        transportModeUsed = data.transportMode || transportModeUsed;
         combinedTranscript = data.fullTranscript || '';
         allSegments = data.segments || [];
         finalSummary = data.summary;
@@ -959,7 +1310,7 @@ export default function App() {
       stepIdx++;
       setCurrentStepIndex(stepIdx);
       if (generateSummary && (allSegments.length > 0 || combinedTranscript)) {
-        updateStep('summary', 'in_progress', 'Gemini 4 Hydrogen 正在通篇分析核心論點、行動建議與時間軸章節...');
+        updateStep('summary', 'in_progress', 'Gemini Helium 正在通篇分析核心論點、行動建議與時間軸章節...');
         const sumResult = await safeApiPostSummary(
           {
             transcript: combinedTranscript,
@@ -1035,32 +1386,52 @@ export default function App() {
         id: projectId,
         title: fileName.replace(/\.[^/.]+$/, ''),
         fileName,
-        fileSize: workingAudioFile.size,
-        mimeType: workingAudioFile.type || mimeType || 'audio/wav',
+        fileSize: workingAudioFile ? workingAudioFile.size : 0,
+        mimeType: workingAudioFile?.type || workingMimeType || 'audio/mp3',
         duration: workingDuration,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         status: 'completed',
         isChunked: shouldChunk || chunksMeta.length > 1,
-        chunkDurationMinutes: shouldChunk ? chunkDurationMinutes : undefined,
+        chunkDurationMinutes: shouldChunk ? effectiveChunkMin : undefined,
         chunksMeta: shouldChunk ? chunksMeta : undefined,
         sourceLanguage: languageHint,
         transcriptionEngine: usedEngine,
         customVocabulary: customVocabulary && customVocabulary.length > 0 ? customVocabulary : undefined,
+        diarizationEnabled: enableDiarization,
+        sourceGcsUri: gcsUri,
+        transportMode: transportModeUsed,
         fullTranscript: combinedTranscript,
         segments: allSegments,
         summary: finalSummary,
         translations: translationsMap,
       };
 
+      let savedVideoKey: string | undefined;
+      if (isVideo && audioFile && audioFile.size <= 350 * 1024 * 1024) {
+        try {
+          const vKey = `video_${projectId}`;
+          await saveAudioBlob(vKey, audioFile);
+          savedVideoKey = vKey;
+        } catch {
+          // Non-fatal: user can still pick the original video file manually in Dubbing Studio
+        }
+      }
+
+      const projectWithVideo: TranscriptionProject = savedVideoKey
+        ? { ...newProject, sourceVideoKey: savedVideoKey }
+        : newProject;
+
       // Save to IndexedDB
-      await saveProjectToDB(newProject);
-      await saveAudioBlob(projectId, workingAudioFile);
+      await saveProjectToDB(projectWithVideo);
+      if (workingAudioFile) {
+        await saveAudioBlob(projectId, workingAudioFile);
+      }
       await loadProjects();
 
       // Open detail view
-      setSelectedProject(newProject);
-      setActiveAudioBlob(workingAudioFile);
+      setSelectedProject(projectWithVideo);
+      setActiveAudioBlob(workingAudioFile || null);
       setIsProcessing(false);
       setCurrentView('detail');
     } catch (error: any) {
@@ -1138,17 +1509,19 @@ export default function App() {
             onBack={() => setCurrentView('dashboard')}
             onUpdateProject={handleUpdateProject}
             onRetranscribe={
-              activeAudioBlob
+              activeAudioBlob || selectedProject.sourceGcsUri
                 ? () => {
                     handleStartProcessing({
-                      audioFile: activeAudioBlob,
+                      audioFile: activeAudioBlob || undefined,
+                      gcsUri: !activeAudioBlob ? selectedProject.sourceGcsUri : undefined,
                       fileName: selectedProject.fileName,
-                      mimeType: activeAudioBlob.type || selectedProject.mimeType || 'audio/wav',
+                      mimeType: activeAudioBlob?.type || selectedProject.mimeType || 'audio/wav',
                       duration: selectedProject.duration,
                       isOver30Minutes: selectedProject.duration > 1800,
                       languageHint: selectedProject.sourceLanguage || 'zh-TW',
                       generateSummary: true,
-                      chunkDurationMinutes: selectedProject.chunkDurationMinutes || 3,
+                      enableDiarization: Boolean(selectedProject.diarizationEnabled),
+                      chunkDurationMinutes: selectedProject.chunkDurationMinutes || 0,
                       customVocabulary: selectedProject.customVocabulary,
                     });
                   }
@@ -1179,7 +1552,7 @@ export default function App() {
       {/* Footer */}
       <footer className="border-t border-slate-900 bg-slate-950/80 py-6 text-center text-xs text-slate-500">
         <p>
-          AudioScribe & Subtitle Studio · Powered by Gemini Transcribe 1 (Backup: Gemini 3.5 Transcribe + VAD) & Gemini 4 Hydrogen · SRT / VTT / TXT / Markdown 匯出
+          AudioScribe & Subtitle Studio · Powered by Gemini Transcribe 1 (Backup: Gemini 3.5 Transcribe + VAD) & Gemini Helium · SRT / VTT / TXT 完整報告匯出
         </p>
       </footer>
     </div>

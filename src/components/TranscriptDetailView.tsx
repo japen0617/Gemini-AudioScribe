@@ -29,6 +29,7 @@ import {
   Loader2,
   CheckCircle2,
   RefreshCw,
+  Headphones,
 } from 'lucide-react';
 import {
   TranscriptionProject,
@@ -39,12 +40,15 @@ import {
   ProofreadChange,
 } from '../types';
 import { AudioPlayer } from './AudioPlayer';
+import { DubbingStudioTab } from './DubbingStudioTab';
 import { formatAudioTime } from '../utils/audioUtils';
+import { getAudioBlob } from '../utils/db';
 import {
   generateSrtContent,
   generateVttContent,
   generateTxtTranscript,
-  generateMarkdownReport,
+  generatePlainTextReport,
+  stripMarkdownSyntax,
   downloadFile,
   downloadAllInZip,
   secondsToDisplayTime,
@@ -68,7 +72,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
   onUpdateProject,
   onRetranscribe,
 }) => {
-  const [activeTab, setActiveTab] = useState<'subtitles' | 'proofread' | 'translation' | 'summary' | 'export' | 'chunks'>('subtitles');
+  const [activeTab, setActiveTab] = useState<'subtitles' | 'proofread' | 'translation' | 'dubbing' | 'summary' | 'export' | 'chunks'>('subtitles');
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [copiedType, setCopiedType] = useState<string | null>(null);
@@ -218,6 +222,27 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
     setTimeout(() => setCopiedType(null), 2000);
   };
 
+  // Download generated AI Chinese dubbing WAV from IndexedDB
+  const handleDownloadDubbingWav = async (mode: 'mixed' | 'pure') => {
+    const key = mode === 'mixed' ? project.dubbing?.mixedAudioKey : project.dubbing?.pureAudioKey;
+    if (!key) return;
+    try {
+      const blob = await getAudioBlob(key);
+      if (!blob) return;
+      const safeName = (project.title || project.fileName || 'dubbing').replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]/g, '_');
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${safeName}_dub_${mode}.wav`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) {
+      console.error('Failed to download dubbing WAV:', e);
+    }
+  };
+
   // Shared helper to build platform-aware API headers
   const buildApiHeaders = (): Record<string, string> => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -272,7 +297,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
     try {
       const mergedSegments: SubtitleSegment[] = [];
       const mergedChanges: ProofreadChange[] = [];
-      let lastModelUsed = 'gemini-4-hydrogen';
+      let lastModelUsed = 'gemini-helium';
       let lastProofreadAt = new Date().toISOString();
 
       for (let b = 0; b < totalBatches; b++) {
@@ -616,7 +641,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
     setTranslationStage(`正在提交 ${langName} 分批翻譯任務（共 ${project.segments.length} 句）...`);
     setTranslationProgress({
       completedBatches: 0,
-      totalBatches: Math.max(1, Math.ceil(project.segments.length / 90)),
+      totalBatches: Math.max(1, Math.ceil(project.segments.length / 50)),
       completedSegments: 0,
       totalSegments: project.segments.length,
     });
@@ -931,6 +956,24 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
         </button>
 
         <button
+          id="tab-dubbing"
+          onClick={() => setActiveTab('dubbing')}
+          className={`flex items-center space-x-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-medium transition-all whitespace-nowrap ${
+            activeTab === 'dubbing'
+              ? 'bg-indigo-600 text-white shadow-md'
+              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
+          }`}
+        >
+          <Headphones className="w-4 h-4 text-emerald-300" />
+          <span>AI 中文配音</span>
+          {(project.dubbing?.mixedAudioKey || project.dubbing?.pureAudioKey) && (
+            <span className="px-1.5 py-0.2 rounded-full bg-emerald-500/25 text-emerald-200 text-[10px]">
+              已合成
+            </span>
+          )}
+        </button>
+
+        <button
           id="tab-summary"
           onClick={() => setActiveTab('summary')}
           className={`flex items-center space-x-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-medium transition-all whitespace-nowrap ${
@@ -1022,7 +1065,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
               <button
                 type="button"
                 onClick={() => setActiveTab('proofread')}
-                title="送交大語言模型 (Gemini 4 Hydrogen) 檢查錯字、同音誤聽與字義修正"
+                title="送交大語言模型 (Gemini Helium) 檢查錯字、同音誤聽與字義修正"
                 className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-cyan-950/70 hover:bg-cyan-900/80 border border-cyan-600/40 text-cyan-200 text-xs transition-colors"
               >
                 <Wand2 className="w-3.5 h-3.5 text-cyan-400" />
@@ -1247,7 +1290,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
                   <span>AI 錯字與字義修正工作室</span>
                 </h3>
                 <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/35 text-cyan-300">
-                  預設模型：Gemini 4 Hydrogen
+                  預設模型：Gemini Helium
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-1">
@@ -1322,7 +1365,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
                 rows={3}
                 value={proofreadVocabText}
                 onChange={(e) => setProofreadVocabText(e.target.value)}
-                placeholder={'每行一個詞彙或以逗號分隔，例如：\nGemini 4 Hydrogen, Vertex AI\n輝達 => NVIDIA'}
+                placeholder={'每行一個詞彙或以逗號分隔，例如：\nGemini Helium, Gemini Platform\n輝達 => NVIDIA'}
                 className="w-full bg-slate-950/90 border border-slate-700/80 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 leading-relaxed"
               />
             </div>
@@ -1374,14 +1417,14 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
                   <Loader2 className="w-4 h-4 animate-spin" />
                   <span>
                     {proofreadProgress && proofreadProgress.total > 1
-                      ? `Gemini 4 Hydrogen 正在校對第 ${proofreadProgress.current} / ${proofreadProgress.total} 批...`
-                      : 'Gemini 4 Hydrogen 正在逐句校對與字義分析...'}
+                      ? `Gemini Helium 正在校對第 ${proofreadProgress.current} / ${proofreadProgress.total} 批...`
+                      : 'Gemini Helium 正在逐句校對與字義分析...'}
                   </span>
                 </>
               ) : (
                 <>
                   <Wand2 className="w-4 h-4" />
-                  <span>送交 Gemini 4 Hydrogen 進行 AI 校對</span>
+                  <span>送交 Gemini Helium 進行 AI 校對</span>
                 </>
               )}
             </button>
@@ -1809,6 +1852,18 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
         </div>
       )}
 
+      {/* ---------------- TAB 2.5: AI CHINESE DUBBING STUDIO ---------------- */}
+      {activeTab === 'dubbing' && (
+        <DubbingStudioTab
+          project={project}
+          audioBlob={audioBlob}
+          apiConfig={apiConfig}
+          buildApiHeaders={buildApiHeaders}
+          onUpdateProject={onUpdateProject}
+          onGoToTranslation={() => setActiveTab('translation')}
+        />
+      )}
+
       {/* ---------------- TAB 3: AI SUMMARY & INSIGHTS ---------------- */}
       {activeTab === 'summary' && (
         <div className="space-y-6">
@@ -1827,7 +1882,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
                 )}
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                完成 AI 校對或手動修改字幕後，可隨時依據最新逐字稿與自訂詞彙重新同步摘要（預設使用 Gemini 4 Hydrogen）。
+                完成 AI 校對或手動修改字幕後，可隨時依據最新逐字稿與自訂詞彙重新同步摘要（預設使用 Gemini Helium）。
               </p>
             </div>
 
@@ -1884,7 +1939,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
                     <button
                       type="button"
                       onClick={() =>
-                        handleCopy(project.summary.executiveSummary, 'exec_summary')
+                        handleCopy(stripMarkdownSyntax(project.summary.executiveSummary), 'exec_summary')
                       }
                       className="text-xs text-slate-400 hover:text-white flex items-center space-x-1"
                     >
@@ -1897,7 +1952,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
                     </button>
                   </div>
                   <p className="text-sm text-slate-200 leading-relaxed bg-slate-950/60 p-4 rounded-xl border border-slate-800/80">
-                    {project.summary.executiveSummary}
+                    {stripMarkdownSyntax(project.summary.executiveSummary)}
                   </p>
                 </div>
 
@@ -1916,7 +1971,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
                         <span className="w-6 h-6 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center text-xs font-mono font-bold flex-shrink-0">
                           {i + 1}
                         </span>
-                        <p className="text-sm text-slate-200 leading-relaxed pt-0.5">{point}</p>
+                        <p className="text-sm text-slate-200 leading-relaxed pt-0.5">{stripMarkdownSyntax(point)}</p>
                       </div>
                     ))}
                   </div>
@@ -1939,7 +1994,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
                             type="checkbox"
                             className="mt-1 rounded border-slate-700 text-indigo-600 focus:ring-indigo-500 w-4 h-4 cursor-pointer"
                           />
-                          <span className="text-sm text-slate-200 leading-relaxed">{action}</span>
+                          <span className="text-sm text-slate-200 leading-relaxed">{stripMarkdownSyntax(action)}</span>
                         </div>
                       ))}
                     </div>
@@ -1951,10 +2006,36 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
               <div className="space-y-6">
                 {/* Chapters with timestamp jumping */}
                 <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-3">
-                  <h3 className="text-base font-bold text-white flex items-center space-x-2">
-                    <Bookmark className="w-5 h-5 text-amber-400" />
-                    <span>⏱️ 主題章節時間軸</span>
-                  </h3>
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-base font-bold text-white flex items-center space-x-2">
+                      <Bookmark className="w-5 h-5 text-amber-400" />
+                      <span>⏱️ 主題章節時間軸</span>
+                    </h3>
+                    {project.summary.chapters && project.summary.chapters.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const chaptersText = project.summary!.chapters
+                            .map((ch) => {
+                              const ts = ch.timestampStr || secondsToDisplayTime(ch.timestamp);
+                              const t = stripMarkdownSyntax(ch.title);
+                              const d = stripMarkdownSyntax(ch.description);
+                              return `[${ts}] ${t}${d ? `：${d}` : ''}`;
+                            })
+                            .join('\n');
+                          handleCopy(chaptersText, 'chapters_timeline');
+                        }}
+                        className="text-xs text-slate-400 hover:text-white flex items-center space-x-1"
+                      >
+                        {copiedType === 'chapters_timeline' ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>複製時間軸</span>
+                      </button>
+                    )}
+                  </div>
                   <p className="text-xs text-slate-400">點擊章節即可跳轉至該音訊時間點：</p>
                   <div className="space-y-2.5">
                     {project.summary.chapters.map((ch, i) => (
@@ -1965,17 +2046,17 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
                       >
                         <div className="flex items-center justify-between text-xs mb-1">
                           <span className="font-mono text-cyan-400 font-semibold group-hover:text-cyan-300">
-                            [{ch.timestampStr}]
+                            [{ch.timestampStr || secondsToDisplayTime(ch.timestamp)}]
                           </span>
                           <span className="text-[10px] text-slate-500 group-hover:text-slate-400">
                             跳轉播放 →
                           </span>
                         </div>
                         <h4 className="text-sm font-semibold text-white group-hover:text-indigo-200">
-                          {ch.title}
+                          {stripMarkdownSyntax(ch.title)}
                         </h4>
                         <p className="text-xs text-slate-400 mt-0.5 line-clamp-2">
-                          {ch.description}
+                          {stripMarkdownSyntax(ch.description)}
                         </p>
                       </div>
                     ))}
@@ -1994,7 +2075,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
                           key={i}
                           className="px-3 py-1 rounded-lg bg-slate-950 border border-slate-800 text-indigo-300 text-xs font-medium"
                         >
-                          #{kw}
+                          #{stripMarkdownSyntax(kw).replace(/^#/, '')}
                         </span>
                       ))}
                     </div>
@@ -2010,13 +2091,13 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
                     <div>
                       <span className="text-slate-500">語氣風格: </span>
                       <span className="font-medium text-white">
-                        {project.summary.toneAndSentiment || '專業、清晰'}
+                        {stripMarkdownSyntax(project.summary.toneAndSentiment || '專業、清晰')}
                       </span>
                     </div>
                     <div>
                       <span className="text-slate-500">目標受眾: </span>
                       <span className="font-medium text-white">
-                        {project.summary.targetAudience || '大眾與相關領域專業人員'}
+                        {stripMarkdownSyntax(project.summary.targetAudience || '大眾與相關領域專業人員')}
                       </span>
                     </div>
                   </div>
@@ -2040,7 +2121,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
               <span>多元格式匯出中心 (Export Hub)</span>
             </h2>
             <p className="text-xs text-slate-400 mt-1">
-              可個別下載 SRT 字幕、VTT、純文字逐字稿、完整 Markdown 報告，或一鍵打包 ZIP。
+              可個別下載 SRT 字幕、VTT、純文字逐字稿、純文字完整報告（含主題章節時間戳記），或一鍵打包 ZIP。
             </p>
           </div>
 
@@ -2165,28 +2246,28 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
               </div>
             </div>
 
-            {/* 4. Markdown Full Report */}
+            {/* 4. Plain Text Full Report */}
             <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-5 flex flex-col justify-between space-y-4">
               <div>
                 <div className="w-10 h-10 rounded-xl bg-purple-500/10 text-purple-400 flex items-center justify-center font-bold text-xs font-mono mb-3">
-                  .MD
+                  .TXT
                 </div>
-                <h3 className="text-sm font-bold text-white">Markdown 完整報告</h3>
+                <h3 className="text-sm font-bold text-white">純文字完整報告</h3>
                 <p className="text-xs text-slate-400 mt-1">
-                  整合檔案資訊、AI 摘要、核心要點、主題章節與完整逐字稿。
+                  無 Markdown 語法，整合檔案資訊、AI 摘要、核心要點、主題章節時間軸（保留時間戳記）與完整逐字稿。
                 </p>
               </div>
 
               <button
                 type="button"
                 onClick={() => {
-                  const md = generateMarkdownReport(project);
-                  downloadFile(md, `${project.title || project.fileName}_report.md`, 'text/markdown');
+                  const report = generatePlainTextReport(project);
+                  downloadFile(report, `${project.title || project.fileName}_report.txt`, 'text/plain;charset=utf-8');
                 }}
                 className="w-full py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold transition-colors flex items-center justify-center space-x-1.5"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>下載 Markdown (.md)</span>
+                <span>下載純文字完整報告 (.txt)</span>
               </button>
             </div>
 
@@ -2215,7 +2296,54 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
               </button>
             </div>
 
-            {/* 6. One-Click Complete ZIP Bundle */}
+            {/* 6. AI Chinese Dubbing WAV */}
+            <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-5 flex flex-col justify-between space-y-4">
+              <div>
+                <div className="w-10 h-10 rounded-xl bg-emerald-500/10 text-emerald-400 flex items-center justify-center font-bold text-xs font-mono mb-3">
+                  .WAV
+                </div>
+                <h3 className="text-sm font-bold text-white">AI 中文配音音檔</h3>
+                <p className="text-xs text-slate-400 mt-1">
+                  匯出對齊時間軸的中文配音成品，支援含背景原聲降噪混音版或純淨中文人聲版。
+                </p>
+              </div>
+
+              {project.dubbing?.mixedAudioKey || project.dubbing?.pureAudioKey ? (
+                <div className="space-y-2">
+                  {project.dubbing?.mixedAudioKey && (
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadDubbingWav('mixed')}
+                      className="w-full py-2 px-3 rounded-lg bg-emerald-600/20 hover:bg-emerald-600 text-emerald-200 hover:text-white text-xs font-semibold transition-colors flex items-center justify-center space-x-1.5 whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>下載中文配音混音版 (.wav)</span>
+                    </button>
+                  )}
+                  {project.dubbing?.pureAudioKey && (
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadDubbingWav('pure')}
+                      className="w-full py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold transition-colors flex items-center justify-center space-x-1.5 whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>下載純中文配音版 (.wav)</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('dubbing')}
+                  className="w-full py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition-colors flex items-center justify-center space-x-1.5 whitespace-nowrap"
+                >
+                  <Headphones className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>前往 AI 中文配音工作室生成</span>
+                </button>
+              )}
+            </div>
+
+            {/* 7. One-Click Complete ZIP Bundle */}
             <div className="bg-gradient-to-br from-indigo-950/60 via-slate-950 to-indigo-950/40 border border-indigo-500/40 rounded-xl p-5 flex flex-col justify-between space-y-4 shadow-lg">
               <div>
                 <div className="w-10 h-10 rounded-xl bg-indigo-500 text-white flex items-center justify-center mb-3 shadow-md">
@@ -2223,7 +2351,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
                 </div>
                 <h3 className="text-sm font-bold text-white">一鍵打包全部檔案</h3>
                 <p className="text-xs text-indigo-200/80 mt-1">
-                  一次下載包含 SRT、VTT、TXT、MD、JSON 與所有翻譯字幕的壓縮包。
+                  一次下載包含 SRT、VTT、TXT 逐字稿、純文字完整報告、JSON、所有翻譯字幕與已合成之 AI 中文配音 WAV 的壓縮包。
                 </p>
               </div>
 

@@ -115,7 +115,7 @@ export const PlatformStatusBar: React.FC<PlatformStatusBarProps> = ({
                     : 'bg-indigo-500/20 border-indigo-500/40 text-indigo-300'
                 }`}
               >
-                {isVertex ? 'Agent Platform' : 'Google AI Studio'}
+                {isVertex ? 'Gemini Platform' : 'Google AI Studio'}
               </span>
 
               {/* Active Model Pill */}
@@ -129,14 +129,14 @@ export const PlatformStatusBar: React.FC<PlatformStatusBarProps> = ({
                 <Sparkles className="w-3 h-3 text-cyan-400" />
                 <span>
                   {isVertex
-                    ? 'Gemini 3.5 Transcribe Preview + VAD (global)'
+                    ? 'Gemini Transcribe 1 (Gemini Platform · 3.5 Preview+VAD 備援)'
                     : 'Gemini Transcribe 1 (v1beta · 3.5+VAD 備援)'}
                 </span>
               </span>
 
               {/* Default LLM Pill */}
               <span className="inline-flex items-center space-x-1 text-[11px] font-mono px-2 py-0.5 rounded-full bg-cyan-950/50 border border-cyan-500/35 text-cyan-200">
-                <span>LLM: Gemini 4 Hydrogen</span>
+                <span>LLM: Gemini Helium</span>
               </span>
 
               {/* Status pill */}
